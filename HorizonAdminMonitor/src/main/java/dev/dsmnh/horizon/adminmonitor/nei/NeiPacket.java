@@ -65,8 +65,9 @@ public final class NeiPacket {
         int itemId = buffer.getInt();
         int count = buffer.getInt();
         int meta = buffer.getShort() & 0xFFFF;
-        int nbtLength = buffer.getShort() & 0xFFFF;
-        if (nbtLength > 0) {
+        // FML 的 ByteBufUtils.writeTag 对无 NBT 的物品写 -1，不能按无符号读
+        int nbtLength = buffer.getShort();
+        if (nbtLength > 0 && buffer.remaining() >= nbtLength) {
             buffer.position(buffer.position() + nbtLength);
         }
         return new NeiPacket(GIVE_ITEM, itemId, count, meta, 0, 0);

@@ -55,6 +55,7 @@ public final class HorizonAdminMonitor extends JavaPlugin {
         startNeiWatch();
 
         getLogger().info("已启用：命令播报 " + (config.enabled() ? "开" : "关")
+                + "，调试模式 " + (config.debug() ? "开（执行者可见自己的播报）" : "关")
                 + "，排除名单 " + config.excludedCount() + " 项");
     }
 
