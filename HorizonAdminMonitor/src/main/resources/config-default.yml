@@ -86,6 +86,6 @@ nei:
   heal: "&f%actor% &7通过 NEI 恢复了生命值"
   gamemode: "&f%actor% &7通过 NEI 将游戏模式改为 &e%mode%"
   enchant: "&f%actor% &7通过 NEI 修改了附魔 &e%enchant% &7等级 &e%level%"
-  # 改时间与切换天气由 NEI 自身向全体广播（nei.chat.time、nei.chat.rain），默认留空避免重复。
-  time: ""
-  weather: ""
+  # 改时间与切换天气：NEI 自身的提示在部分版本里不会显示，统一由插件播报。
+  time: "&f%actor% &7通过 NEI 将时间设为 &e%time%"
+  weather: "&f%actor% &7通过 NEI 将天气切换为 &e%weather%"
