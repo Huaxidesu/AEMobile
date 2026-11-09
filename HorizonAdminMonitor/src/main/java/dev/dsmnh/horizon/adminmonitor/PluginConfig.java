@@ -41,8 +41,8 @@ public final class PluginConfig {
     private final String prefix;
     private final String consoleName;
     private final boolean watchConsole;
-    private final boolean skipActor;
     private final boolean requirePermission;
+    private final boolean debug;
     private final Set<String> exclude;
     private final Map<String, RuleSettings> rules;
     private final Set<String> extraCommands;
@@ -54,8 +54,8 @@ public final class PluginConfig {
         this.prefix = file.getString("prefix", "&8[&6红扳手之神&8] &r");
         this.consoleName = file.getString("console-name", "控制台");
         this.watchConsole = file.getBoolean("watch-console", true);
-        this.skipActor = file.getBoolean("skip-actor", true);
         this.requirePermission = file.getBoolean("require-permission", true);
+        this.debug = file.getBoolean("debug", false);
         this.exclude = readExclude(file.getStringList("exclude"));
         this.rules = readRules(file.getConfigurationSection("commands"));
         this.extraCommands = readLowercase(file.getStringList("extra-commands"));
@@ -83,13 +83,18 @@ public final class PluginConfig {
         return watchConsole;
     }
 
-    public boolean skipActor() {
-        return skipActor;
-    }
-
     /** 是否要求执行者真的能用该命令，避免普通玩家输入后产生假播报。 */
     public boolean requirePermission() {
         return requirePermission;
+    }
+
+    /**
+     * 调试模式：执行者本人也接收自己操作的播报，并把收到的命令与 NEI 包写入控制台。
+     *
+     * <p>关闭时执行者看不到自己的播报，只有其他玩家能看到，符合「让玩家监督管理员」的用法。</p>
+     */
+    public boolean debug() {
+        return debug;
     }
 
     public Set<String> extraCommands() {

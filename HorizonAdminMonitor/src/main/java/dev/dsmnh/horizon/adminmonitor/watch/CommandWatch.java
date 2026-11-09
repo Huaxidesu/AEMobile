@@ -25,8 +25,14 @@ public final class CommandWatch implements Listener {
         this.plugin = plugin;
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
+        if (event.isCancelled()) {
+            if (plugin.config().debug()) {
+                plugin.getLogger().info("[debug] 命令事件被其它插件取消：" + event.getMessage());
+            }
+            return;
+        }
         handle(event.getPlayer(), event.getMessage());
     }
 
@@ -44,6 +50,10 @@ public final class CommandWatch implements Listener {
 
     private void handle(Player player, String rawLine) {
         PluginConfig config = plugin.config();
+        if (config.debug()) {
+            plugin.getLogger().info("[debug] 收到命令：" + rawLine
+                    + "（" + (player == null ? "控制台" : player.getName() + "/op=" + player.isOp()) + "）");
+        }
         if (!config.enabled()) {
             return;
         }
@@ -62,17 +72,29 @@ public final class CommandWatch implements Listener {
         CommandRule rule = plugin.rules().byLabel(label);
         if (rule == null) {
             if (!config.extraCommands().contains(label)) {
+                if (config.debug()) {
+                    plugin.getLogger().info("[debug] 未匹配任何规则，跳过：" + label);
+                }
                 return;
             }
             rule = plugin.rules().generic();
         }
         if (!config.ruleEnabled(rule.key())) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] 规则已关闭：" + rule.key());
+            }
             return;
         }
         if (player != null && config.isExcluded(player)) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] 执行者在排除名单：" + player.getName());
+            }
             return;
         }
         if (player != null && !mayUse(player, label)) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] 权限判定未通过：" + player.getName() + " / " + label);
+            }
             return;
         }
 

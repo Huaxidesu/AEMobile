@@ -33,7 +33,7 @@ public final class Broadcaster {
         String plain = ChatColor.stripColor(line);
 
         for (Player online : Bukkit.getOnlinePlayers()) {
-            if (config.skipActor() && actor != null && online.getUniqueId().equals(actor.getUniqueId())) {
+            if (!config.debug() && actor != null && online.getUniqueId().equals(actor.getUniqueId())) {
                 continue;
             }
             online.sendMessage(line);

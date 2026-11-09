@@ -48,6 +48,14 @@ public final class NeiWatch {
     }
 
     private static void handle(HorizonAdminMonitor plugin, PacketEvent event) {
+        try {
+            doHandle(plugin, event);
+        } catch (RuntimeException e) {
+            plugin.getLogger().warning("解析 NEI 包失败：" + e);
+        }
+    }
+
+    private static void doHandle(HorizonAdminMonitor plugin, PacketEvent event) {
         PluginConfig config = plugin.config();
         if (!config.neiEnabled() || event.isCancelled()) {
             return;
@@ -63,14 +71,27 @@ public final class NeiWatch {
             return;
         }
         if (!CHANNEL.equals(channel) || data == null || data.length == 0) {
+            if (config.debug() && data != null) {
+                plugin.getLogger().info("[debug] 自定义包：通道=" + channel + "，长度=" + data.length);
+            }
             return;
         }
+        if (config.debug()) {
+            plugin.getLogger().info("[debug] NEI 包：长度=" + data.length
+                    + "，类型=" + (data[0] & 0xFF) + "，玩家=" + event.getPlayer());
+        }
         if ((data[0] & COMPRESSED_FLAG) != 0) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] NEI 包为压缩包，跳过");
+            }
             return;
         }
 
         NeiPacket action = NeiPacket.parse(data);
         if (action == null) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] NEI 包未解析，原始字节：" + hex(data));
+            }
             return;
         }
 
@@ -79,11 +100,17 @@ public final class NeiWatch {
             return;
         }
         if (!allowed(player, action)) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] NEI 鉴权未通过：" + action.action());
+            }
             return;
         }
 
         final String template = templateFor(config, action);
         if (template.isEmpty()) {
+            if (config.debug()) {
+                plugin.getLogger().info("[debug] NEI 动作模板为空：" + action.type());
+            }
             return;
         }
 
@@ -95,6 +122,17 @@ public final class NeiWatch {
                 plugin.broadcaster().broadcast(template, placeholders, player);
             }
         });
+    }
+
+    private static String hex(byte[] data) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < data.length && i < 32; i++) {
+            if (i > 0) {
+                builder.append(' ');
+            }
+            builder.append(String.format("%02X", data[i] & 0xFF));
+        }
+        return builder.toString();
     }
 
     private static String templateFor(PluginConfig config, NeiPacket action) {
