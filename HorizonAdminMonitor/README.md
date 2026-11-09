@@ -2,15 +2,16 @@
 
 Minecraft 1.7.10 服务端的 Bukkit 插件，把管理员的高权限操作转成全体玩家可见的播报。
 
-目标运行环境为 Thermos 及其分支 Crucible，与 [HorizonFixPlugin](../HorizonFixPlugin) 相同：
-只使用 `org.bukkit` 公开接口，不访问 NMS，不修改模组代码。
+目标运行环境为 Thermos 及其分支 Crucible，与 [HorizonFixPlugin](../HorizonFixPlugin) 相同。
+命令播报只使用 `org.bukkit` 公开接口；物品名解析与 NEI 包读取通过反射调用服务端已有的类，
+不修改模组代码。
 
 ## 1. 功能
 
 | 来源 | 覆盖的操作 |
 |---|---|
-| 命令 | `/give`、`/i`、`/gamemode`、`/time`、`/weather`、`/effect`、`/enchant`、`/xp`、`/tp`、`/summon`、`/setblock`、`/difficulty`、`/gamerule`、`/op`、`/heal` 等，可在配置中增删 |
-| NEI 作弊面板 | 取物品、改时间、治疗、切换天气、改游戏模式、改附魔（需要 ProtocolLib） |
+| 命令 | `/give`、`/i`、`/gamemode`、`/time`、`/weather`、`/effect`、`/enchant`、`/xp`、`/tp`、`/summon`、`/difficulty`、`/gamerule`、`/op`、`/heal` 等，可在配置中增删 |
+| NEI 作弊面板 | 取物品、治疗、改游戏模式、改附魔（需要 ProtocolLib）；改时间与天气由 NEI 自身向全体广播，默认不重复播报 |
 
 播报内容为中文描述，例如：
 
@@ -21,6 +22,8 @@ Minecraft 1.7.10 服务端的 Bukkit 插件，把管理员的高权限操作转�
 ```
 
 管理员自己仍然看到命令原本的回显，播报是额外增加的；执行者默认不重复接收播报，可用 `skip-actor` 调整。
+只有确实能执行该命令的玩家才会触发播报，普通玩家输入 `/give` 不会产生与实际效果不符的提示，
+该判定可用 `require-permission` 关闭。
 
 ## 2. 排除名单
 
