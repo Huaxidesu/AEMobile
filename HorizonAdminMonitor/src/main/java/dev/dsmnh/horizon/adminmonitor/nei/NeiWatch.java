@@ -119,6 +119,10 @@ public final class NeiWatch {
 
             @Override
             public void run() {
+                if (action.type() == NeiPacket.TOGGLE_RAIN) {
+                    // 包已在本 tick 生效，这里读到的是切换后的状态
+                    placeholders.put("weather", player.getWorld().hasStorm() ? "雨天" : "晴天");
+                }
                 plugin.broadcaster().broadcast(template, placeholders, player);
             }
         });
