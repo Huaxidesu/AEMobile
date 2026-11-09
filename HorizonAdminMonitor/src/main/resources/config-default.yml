@@ -5,7 +5,7 @@
 enabled: true
 
 # 播报前缀，支持 & 颜色码。
-prefix: "&8[&6管理&8] &r"
+prefix: "&8[&6红扳手之神&8] &r"
 
 # 控制台或 RCON 执行命令时的执行者名。
 console-name: "控制台"

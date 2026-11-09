@@ -51,7 +51,7 @@ public final class PluginConfig {
 
     private PluginConfig(FileConfiguration file) {
         this.enabled = file.getBoolean("enabled", true);
-        this.prefix = file.getString("prefix", "&8[&6管理&8] &r");
+        this.prefix = file.getString("prefix", "&8[&6红扳手之神&8] &r");
         this.consoleName = file.getString("console-name", "控制台");
         this.watchConsole = file.getBoolean("watch-console", true);
         this.skipActor = file.getBoolean("skip-actor", true);
