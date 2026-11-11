@@ -32,6 +32,10 @@ public final class HorizonModClient {
 
     private static final String SU_SIDEBAR = "serverutils.client.gui.SidebarButtonManager";
 
+    /** 与 sidebar_buttons.json 的 icon 和标题语言键同源，SU 按钮与自有 HUD 后备共用。 */
+    static final String SIDEBAR_ICON = "dsmnhmobile:textures/gui/sidebar/horizon.png";
+    static final String SIDEBAR_TITLE_KEY = "sidebar_button.dsmnhmobile.horizon";
+
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         LOG.info("HorizonModClient {} 已加载", Tags.VERSION);
@@ -63,7 +67,6 @@ public final class HorizonModClient {
      */
     @SideOnly(Side.CLIENT)
     static final class OwnSidebar {
-        private static final String ICON = "dsmnhmobile:textures/gui/sidebar/horizon.png";
         private static boolean registered;
         private static KeyBinding openKey;
 
@@ -95,10 +98,10 @@ public final class HorizonModClient {
                 int y = 4;
                 // 面板：半透明底 + 图标 + 文案（与 SU 按钮同源的图标与语言键）
                 Gui.drawRect(x, y, x + 74, y + 18, 0x66000000);
-                mc.getTextureManager().bindTexture(new net.minecraft.util.ResourceLocation(ICON));
+                mc.getTextureManager().bindTexture(new net.minecraft.util.ResourceLocation(HorizonModClient.SIDEBAR_ICON));
                 drawIcon(x + 2, y + 2, 14, 14);
                 mc.fontRenderer.drawStringWithShadow(
-                        I18n.format("sidebar_button.dsmnhmobile.horizon"), x + 19, y + 5, 0xFFFFFF);
+                        I18n.format(HorizonModClient.SIDEBAR_TITLE_KEY), x + 19, y + 5, 0xFFFFFF);
             }
 
             /** 16x16 贴图按目标尺寸绘制（GTNH 映射无 drawModalRectWithCustomSizedTexture，走 Tessellator）。 */
