@@ -1,8 +1,0 @@
-target/
-libs/*.jar
-tmp/
-.idea/
-*.iml
-
-# 仓库根的 .gitignore 忽略了全部 .bat，构建脚本需要入库
-!build.bat
