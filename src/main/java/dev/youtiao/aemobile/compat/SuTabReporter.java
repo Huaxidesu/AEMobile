@@ -30,10 +30,11 @@ public final class SuTabReporter {
 
     private static volatile String lastHeader;
     private static volatile String lastFooter;
-    /** 上一轮上报的组名快照，用于去重 */
+    /** 上一轮上报的队伍表指纹，用于变更驱动 */
     private static volatile String lastTeams;
     private static volatile boolean missingLogged;
     private static volatile boolean failureLogged;
+    private static volatile boolean teamsFailureLogged;
 
     /** 周期重发的间隔：1 分钟（20 tps × 60）。 */
     private static final int REFRESH_TICKS = 20 * 60;
@@ -47,6 +48,17 @@ public final class SuTabReporter {
     public static final class Listener {
         @SubscribeEvent
         public void onJoin(PlayerEvent.PlayerLoggedInEvent event) {
+            reportAsync(true);
+        }
+
+        /**
+         * 玩家下线也要上报：队伍表少了一个人，代理那边的 TAB 要跟着移除。
+         *
+         * <p>不能省成「等下一轮轮询」—— 下线后如果长时间没有别人登录，
+         * 代理会一直显示一个已经离线的人，点它还打不开资料。
+         */
+        @SubscribeEvent
+        public void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
             reportAsync(true);
         }
 
@@ -91,9 +103,61 @@ public final class SuTabReporter {
 
     private static void reportOnce(boolean dedupe) {
         reportHeaderFooter(dedupe);
-        // 组名与页眉页脚独立上报：没装 SU 时 readSuTab() 返回 null，
-        // 但队伍数据来自 AEMobileChat 的 TeamInfo，与 SU 无关，不能跟着一起跳过。
         reportTeams(dedupe);
+    }
+
+    /**
+     * 上报本服各玩家的队伍名与队伍颜色，供代理拼 TAB 文案。
+     *
+     * <p>队伍数据在子服的 ServerUtilities 里，代理是独立进程读不到，只能这样带过去。
+     * 读的是 AEMobileChat 的 {@code TeamInfo}，与 SU 配置项无关，所以没装 SU 时
+     * 页眉页脚会跳过、这里照常工作。
+     *
+     * <p><b>变更驱动</b>：用一个指纹串比对，内容没变就不发。玩家进出、改组、改名都会
+     * 改变指纹；返回空表（无人在线）同样是一个有效状态，会覆盖掉上一次的旧数据。
+     */
+    private static void reportTeams(boolean dedupe) {
+        Map<String, String> teams = collectTeams();
+        if (teams == null) return;
+
+        String fingerprint = teams.toString();
+        if (dedupe && fingerprint.equals(lastTeams)) return;
+
+        int port = serverPort();
+        if (ProxyBridge.pushTeams(Config.bridgeServerName, port, teams)) {
+            lastTeams = fingerprint;
+        } else if (!teamsFailureLogged) {
+            teamsFailureLogged = true;
+            AEMobile.warn("[AEMobile] TAB 队伍名上报失败（代理低于 1.4.1 时属正常），"
+                    + "TAB 中不会显示队伍名");
+        }
+    }
+
+    /**
+     * 采集「玩家名 → 组名 + 制表符 + 队伍颜色码」。
+     *
+     * <p>用制表符分隔：组名允许含空格但不含制表符。颜色码是单个字符（{@code b} / {@code d} …），
+     * 由代理拼成 {@code §b} 使用。
+     *
+     * @return 没有队伍插件或取不到玩家列表时返回 {@code null}（调用方跳过本次上报）
+     */
+    private static Map<String, String> collectTeams() {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) return null;
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        try {
+            for (Object o : server.getConfigurationManager().playerEntityList) {
+                if (!(o instanceof EntityPlayerMP)) continue;
+                EntityPlayerMP p = (EntityPlayerMP) o;
+                String team = GtnChatCompat.teamName(p);
+                if (team == null || team.isEmpty()) continue;
+                String color = GtnChatCompat.teamColor(p);
+                out.put(p.getCommandSenderName(), team + "\t" + (color == null ? "" : color));
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        return out;
     }
 
     private static void reportHeaderFooter(boolean dedupe) {
@@ -119,51 +183,6 @@ public final class SuTabReporter {
             AEMobile.warn("[AEMobile] TAB 文案上报失败（代理没开 tab_source 或版本低于 1.1.1），"
                     + "代理会退回 config.yml 里的文案");
         }
-    }
-
-    /**
-     * 上报本服各玩家的队伍组名。
-     *
-     * <p>队伍存在子服的 scoreboard 里，代理读不到，只能由这里带过去，
-     * 代理侧再把 {@code [组名] 玩家名} 拼进 TAB。队伍数据来自 AEMobileChat 的
-     * {@code TeamInfo}（不是 ServerUtilities 的配置），所以与 SU 是否安装无关。
-     *
-     * <p>每次都对全服玩家重新采集：人数是个位数到几十的量级，开销可以忽略，
-     * 而增量维护队伍变更（改组、退队、队伍改名）容易漏。
-     */
-    private static void reportTeams(boolean dedupe) {
-        Map<String, String> teams = collectTeams();
-        if (teams == null) return;
-
-        String fingerprint = teams.toString();
-        if (dedupe && fingerprint.equals(lastTeams)) return;
-
-        int port = serverPort();
-        if (ProxyBridge.pushTeams(Config.bridgeServerName, port, teams)) {
-            lastTeams = fingerprint;
-        }
-    }
-
-    /** 采集「玩家名 → 组名␉颜色」；没有队伍插件时返回空 map，取不到玩家列表时返回 null。 */
-    private static Map<String, String> collectTeams() {
-        MinecraftServer server = MinecraftServer.getServer();
-        if (server == null) return null;
-        Map<String, String> out = new LinkedHashMap<String, String>();
-        try {
-            for (Object o : server.getConfigurationManager().playerEntityList) {
-                if (!(o instanceof EntityPlayerMP)) continue;
-                EntityPlayerMP p = (EntityPlayerMP) o;
-                String team = GtnChatCompat.teamName(p);
-                if (team == null || team.isEmpty()) continue;
-                // 值与颜色一起带过去，代理拼 TAB 时按队伍色渲染组名。
-                // 用 \t 分隔：组名本身可能含空格，但不会含制表符。
-                String color = GtnChatCompat.teamColor(p);
-                out.put(p.getCommandSenderName(), team + "\t" + (color == null ? "" : color));
-            }
-        } catch (Throwable t) {
-            return null;
-        }
-        return out;
     }
 
     /**
