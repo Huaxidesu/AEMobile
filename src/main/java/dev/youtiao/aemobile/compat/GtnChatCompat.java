@@ -239,6 +239,51 @@ public final class GtnChatCompat {
     }
 
     /** 玩家所在世界的显示名；获取不到时返回空串 */
+    /**
+     * 玩家的队伍组名，供代理侧 TAB 列表拼 {@code [组名] 玩家名}。
+     *
+     * <p>数据来自 AEMobileChat 的 {@code TeamInfo.of(player).name}（其内部读
+     * ServerUtilities 的 {@code Universe} 队伍）。没装 AEMobileChat 或该玩家没有队伍时返回空串。
+     *
+     * <p>组名里可能带 {@code &} 颜色码（管理员的队伍名允许自定义），这里原样带回，
+     * 由代理在拼 TAB 文案时转成 {@code §} —— 转换放在一处，服务端不必关心渲染细节。
+     */
+    public static String teamName(EntityPlayerMP player) {
+        check();
+        if (mTeamOf == null || player == null) return "";
+        try {
+            Object info = mTeamOf.invoke(null, player);
+            if (info == null) return "";
+            Field f = field(info.getClass(), "name");
+            if (f == null) return "";
+            Object name = f.get(info);
+            return name == null ? "" : String.valueOf(name);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 玩家所属队伍的颜色码字符（{@code 9} / {@code b} 这样，不带 {@code §}）。
+     *
+     * <p>TAB 里的组名要按队伍色显示，而颜色只有子服知道，所以与组名一起上报。
+     * 取不到时返回 {@code TeamInfo.DEFAULT_COLOR}（青），与聊天里一致。
+     */
+    public static String teamColor(EntityPlayerMP player) {
+        check();
+        if (mTeamOf == null || player == null) return "";
+        try {
+            Object info = mTeamOf.invoke(null, player);
+            if (info == null) return "";
+            Field f = field(info.getClass(), "color");
+            if (f == null) return "";
+            Object color = f.get(info);
+            return color == null ? "" : String.valueOf(color);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     public static String worldOf(EntityPlayerMP player) {
         check();
         if (mWorldOf == null || player == null) return "";

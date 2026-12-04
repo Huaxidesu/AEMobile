@@ -3,8 +3,10 @@
 | 仓库 | 是什么 |
 |---|---|
 | **[AEMobile](https://github.com/Huaxidesu/AEMobile)** | 服务端 mod（本仓库）：AE 监控器、TCP 服务、图标导出命令 |
-| [AEMobileApp](https://github.com/Huaxidesu/AEMobileApp) | 手机端 App：AE 监控、物品 / 流体 / 源质终端 |
+| [AEMobileApp](https://github.com/Huaxidesu/AEMobileApp) | 手机端 App：AE 监控、物品 / 流体 / 源质终端、公屏聊天 |
 | [AEMobileIcoOutput](https://github.com/Huaxidesu/AEMobileIcoOutput) | 图标库维护包：导出、建库、出包脚本 |
+| [AEMobileBridge](https://github.com/Huaxidesu/AEMobileBridge) | 代理插件（BungeeCord）：App 命令桥、TAB 样式下发、超长聊天守卫 |
+| [AEMobileChat](https://github.com/Huaxidesu/AEMobileChat) | 聊天增强与跨服转发 mod：富文本格式化、跨服转发、成就公告 |
 
 服务端 mod：把 GTNH 服务器里的 AE 网络暴露给手机 App，用自定义 TCP 协议传输。
 
@@ -36,6 +38,10 @@ mixin 分支被跳过）时，才反射调用 `serverutils.client.tab.ModernTabR
 - 3.5.2 起上报会带上本服 `server.properties` 的 `server-port`，代理据此自动识别出这是哪个子服
   （如 25588 → `mgl`）；**`[bridge] server-name` 保持默认空即可**，只有代理连本服的端口和
   `server.properties` 不一致时才需要手动填写。
+- 3.7.2 起还会通过 `tab_teams` 上报本服各玩家的队伍组名与队伍颜色，供代理在 TAB 里拼
+  `[组名] 玩家名`（组名按队伍色渲染，本服玩家排在前面、跨服玩家灰色）。
+  队伍数据读自 AEMobileChat 的 `TeamInfo`，没装 AEMobileChat 时该项静默跳过。
+  内容有变化才发；代理重启会丢缓存，所以另有每 1 分钟的定时重发兜底。
 - 已知冲突：`BetterPingDisplay` 会取消该事件并整份重画原版 TAB，和 SU 的 `showPingNumber`
   功能重复，装了它页眉页脚就不显示，建议移除。
 - `NecroTempus` 的 PlayerTab 模块也会接管 TAB：它先取消 `PLAYER_LIST` 事件再自行绘制一份，

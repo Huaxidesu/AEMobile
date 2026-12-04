@@ -95,6 +95,53 @@ public final class ProxyBridge {
     }
 
     /**
+     * 上报本服玩家的队伍组名，供代理侧的 TAB 列表显示 {@code [组名] 玩家名}。
+     *
+     * <p>队伍数据在子服的 scoreboard 里，代理读不到，只能这样带过去。
+     * 传 {@code teams} 为 {@code null} 表示清空（本服没有队伍插件时用）。
+     *
+     * @param server 子服名（空则由代理按端口反查）
+     * @param port   本服监听端口
+     * @param teams  玩家名 → 组名（含颜色码），可为空 map 表示全部没有组名
+     */
+    public static boolean pushTeams(String server, int port, Map<String, String> teams) {
+        if (!Config.bridgeEnabled) return false;
+        if (teams == null) return false;
+
+        Map<String, Object> req = new LinkedHashMap<String, Object>();
+        req.put("op", "tab_teams");
+        req.put("secret", Config.bridgeSecret);
+        req.put("server", server == null ? "" : server);
+        if (port > 0) req.put("port", port);
+        req.put("teams", new LinkedHashMap<String, String>(teams));
+
+        Socket socket = new Socket();
+        try {
+            socket.connect(new InetSocketAddress(Config.bridgeHost, Config.bridgePort), 2000);
+            socket.setSoTimeout(4000);
+            PrintWriter out = new PrintWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
+            out.println(Json.write(req));
+            out.flush();
+
+            BufferedReader in = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            String line = in.readLine();
+            if (line == null) return false;
+            JsonNode node = Json.read(line);
+            return node != null && node.path("ok").asBoolean(false);
+        } catch (Throwable t) {
+            AEMobile.debug("[AEMobile] tab_teams 上报失败：" + t);
+            return false;
+        } finally {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
      * @param player    以谁的身份执行（在线用真实玩家，离线用最后一次登录名）
      * @param command   不带前导 / 的命令，例如 {@code "music search 晴天"}
      * @param captureMs 命令返回后继续收集聊天的时间；异步命令（搜歌）传 3500

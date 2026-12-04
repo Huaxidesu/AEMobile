@@ -5,6 +5,11 @@ import cpw.mods.fml.common.gameevent.PlayerEvent;
 import dev.youtiao.aemobile.AEMobile;
 import dev.youtiao.aemobile.Config;
 import dev.youtiao.aemobile.net.ProxyBridge;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.server.MinecraftServer;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 把本服 ServerUtilities 的 TAB 页眉页脚上报给代理。
@@ -25,8 +30,15 @@ public final class SuTabReporter {
 
     private static volatile String lastHeader;
     private static volatile String lastFooter;
+    /** 上一轮上报的组名快照，用于去重 */
+    private static volatile String lastTeams;
     private static volatile boolean missingLogged;
     private static volatile boolean failureLogged;
+
+    /** 周期重发的间隔：1 分钟（20 tps × 60）。 */
+    private static final int REFRESH_TICKS = 20 * 60;
+    /** 只在主线程累加，不需要同步 */
+    private static int tickCounter;
 
     private SuTabReporter() {
     }
@@ -35,29 +47,64 @@ public final class SuTabReporter {
     public static final class Listener {
         @SubscribeEvent
         public void onJoin(PlayerEvent.PlayerLoggedInEvent event) {
-            reportAsync();
+            reportAsync(true);
+        }
+
+        /**
+         * 周期性强制重发。
+         *
+         * <p>代理（AEMobileBridge）的文案缓存只在内存里，代理重启就没了；而后端这边
+         * 有去重，内容不变就不会再发 —— 结果是代理重启后所有自定义 TAB 样式永久退回
+         * 内置默认值，直到有人改了 SU 配置或后端重启。这里定时无条件下发一次，把
+         * 恢复时间收敛到 {@link #REFRESH_TICKS} 个 tick 以内。
+         */
+        @SubscribeEvent
+        public void onTick(cpw.mods.fml.common.gameevent.TickEvent.ServerTickEvent event) {
+            if (event.phase != cpw.mods.fml.common.gameevent.TickEvent.Phase.END) return;
+            if (++tickCounter < REFRESH_TICKS) return;
+            tickCounter = 0;
+            reportAsync(false);
         }
     }
 
-    /** 后台线程上报，不要在主线程里等待 socket。 */
-    public static void reportAsync() {
+    /**
+     * 后台线程上报，不要在主线程里等待 socket。
+     *
+     * @param dedupe {@code true} 时内容没变就不发（玩家登录用）；
+     *               {@code false} 时强制重发（代理重启后补发用）
+     */
+    public static void reportAsync(final boolean dedupe) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                reportOnce();
+                reportOnce(dedupe);
             }
         }, "AEMobile-tab-source");
         t.setDaemon(true);
         t.start();
     }
 
-    private static void reportOnce() {
+    /** 强制重发一次，忽略去重。供代理重启后补发文案使用。 */
+    public static void reportAsync() {
+        reportAsync(false);
+    }
+
+    private static void reportOnce(boolean dedupe) {
+        reportHeaderFooter(dedupe);
+        // 组名与页眉页脚独立上报：没装 SU 时 readSuTab() 返回 null，
+        // 但队伍数据来自 AEMobileChat 的 TeamInfo，与 SU 无关，不能跟着一起跳过。
+        reportTeams(dedupe);
+    }
+
+    private static void reportHeaderFooter(boolean dedupe) {
         String[] tab = readSuTab();
         if (tab == null) return;
         String h = tab[0] == null ? "" : tab[0];
         String f = tab[1] == null ? "" : tab[1];
-        // 内容没变就不重复发：玩家每次登录都会触发，但 Su 配置通常一整天都不改
-        if (h.equals(lastHeader) && f.equals(lastFooter)) return;
+        // 内容没变就不重复发：玩家每次登录都会触发，但 SU 配置通常一整天都不改。
+        // 注意去重只对「玩家登录」这条路成立 —— 代理重启会清空它自己的缓存，
+        // 而本类还记着上次发过什么，此时必须强制重发，否则代理只能退回内置默认文案。
+        if (dedupe && h.equals(lastHeader) && f.equals(lastFooter)) return;
 
         int port = serverPort();
         boolean ok = ProxyBridge.pushTabSource(Config.bridgeServerName, port, h, f);
@@ -72,6 +119,51 @@ public final class SuTabReporter {
             AEMobile.warn("[AEMobile] TAB 文案上报失败（代理没开 tab_source 或版本低于 1.1.1），"
                     + "代理会退回 config.yml 里的文案");
         }
+    }
+
+    /**
+     * 上报本服各玩家的队伍组名。
+     *
+     * <p>队伍存在子服的 scoreboard 里，代理读不到，只能由这里带过去，
+     * 代理侧再把 {@code [组名] 玩家名} 拼进 TAB。队伍数据来自 AEMobileChat 的
+     * {@code TeamInfo}（不是 ServerUtilities 的配置），所以与 SU 是否安装无关。
+     *
+     * <p>每次都对全服玩家重新采集：人数是个位数到几十的量级，开销可以忽略，
+     * 而增量维护队伍变更（改组、退队、队伍改名）容易漏。
+     */
+    private static void reportTeams(boolean dedupe) {
+        Map<String, String> teams = collectTeams();
+        if (teams == null) return;
+
+        String fingerprint = teams.toString();
+        if (dedupe && fingerprint.equals(lastTeams)) return;
+
+        int port = serverPort();
+        if (ProxyBridge.pushTeams(Config.bridgeServerName, port, teams)) {
+            lastTeams = fingerprint;
+        }
+    }
+
+    /** 采集「玩家名 → 组名␉颜色」；没有队伍插件时返回空 map，取不到玩家列表时返回 null。 */
+    private static Map<String, String> collectTeams() {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) return null;
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        try {
+            for (Object o : server.getConfigurationManager().playerEntityList) {
+                if (!(o instanceof EntityPlayerMP)) continue;
+                EntityPlayerMP p = (EntityPlayerMP) o;
+                String team = GtnChatCompat.teamName(p);
+                if (team == null || team.isEmpty()) continue;
+                // 值与颜色一起带过去，代理拼 TAB 时按队伍色渲染组名。
+                // 用 \t 分隔：组名本身可能含空格，但不会含制表符。
+                String color = GtnChatCompat.teamColor(p);
+                out.put(p.getCommandSenderName(), team + "\t" + (color == null ? "" : color));
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        return out;
     }
 
     /**
