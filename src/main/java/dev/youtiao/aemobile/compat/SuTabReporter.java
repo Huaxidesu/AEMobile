@@ -38,8 +38,11 @@ public final class SuTabReporter {
 
     /** 周期重发的间隔：1 分钟（20 tps × 60）。 */
     private static final int REFRESH_TICKS = 20 * 60;
+    /** 电压缓存刷新间隔：5 秒。任务库查询在主线程，太频繁会占 tick 预算。 */
+    private static final int VOLTAGE_REFRESH_TICKS = 20 * 5;
     /** 只在主线程累加，不需要同步 */
     private static int tickCounter;
+    private static int voltageTicks;
 
     private SuTabReporter() {
     }
@@ -48,6 +51,15 @@ public final class SuTabReporter {
     public static final class Listener {
         @SubscribeEvent
         public void onJoin(PlayerEvent.PlayerLoggedInEvent event) {
+            // 先把这名玩家的电压算进缓存，再上报队伍表。
+            // 否则首次上报时缓存还没建立，电压段永远是空的 —— 实测「已接上 BetterQuesting」
+            // 与「队伍表已上报」出现在同一秒就是这个原因。登录事件在主线程，可以安全查任务库。
+            if (event.player instanceof EntityPlayerMP) {
+                try {
+                    GtnChatCompat.primeVoltage((EntityPlayerMP) event.player);
+                } catch (Throwable ignored) {
+                }
+            }
             reportAsync(true);
         }
 
@@ -59,6 +71,7 @@ public final class SuTabReporter {
          */
         @SubscribeEvent
         public void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+            // 下线时立刻重报一次，让代理把这名玩家从 TAB 里摘掉
             reportAsync(true);
         }
 
@@ -73,9 +86,28 @@ public final class SuTabReporter {
         @SubscribeEvent
         public void onTick(cpw.mods.fml.common.gameevent.TickEvent.ServerTickEvent event) {
             if (event.phase != cpw.mods.fml.common.gameevent.TickEvent.Phase.END) return;
+            // 每 5 秒把在线玩家的电压缓存刷一遍（主线程才能读任务库）。
+            // 上报线程随后只在缓存里取值，不直接查 BetterQuesting。
+            if (++voltageTicks >= VOLTAGE_REFRESH_TICKS) {
+                voltageTicks = 0;
+                primeVoltages();
+            }
             if (++tickCounter < REFRESH_TICKS) return;
             tickCounter = 0;
             reportAsync(false);
+        }
+
+        /** 在主线程把在线玩家的电压算一遍，写入 AEMobileChat 的缓存。 */
+        private static void primeVoltages() {
+            MinecraftServer server = MinecraftServer.getServer();
+            if (server == null) return;
+            for (Object o : server.getConfigurationManager().playerEntityList) {
+                if (!(o instanceof EntityPlayerMP)) continue;
+                try {
+                    GtnChatCompat.primeVoltage((EntityPlayerMP) o);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -119,7 +151,6 @@ public final class SuTabReporter {
     private static void reportTeams(boolean dedupe) {
         Map<String, String> teams = collectTeams();
         if (teams == null) return;
-
         String fingerprint = teams.toString();
         if (dedupe && fingerprint.equals(lastTeams)) return;
 
@@ -150,9 +181,15 @@ public final class SuTabReporter {
                 if (!(o instanceof EntityPlayerMP)) continue;
                 EntityPlayerMP p = (EntityPlayerMP) o;
                 String team = GtnChatCompat.teamName(p);
-                if (team == null || team.isEmpty()) continue;
                 String color = GtnChatCompat.teamColor(p);
-                out.put(p.getCommandSenderName(), team + "\t" + (color == null ? "" : color));
+                String voltage = GtnChatCompat.voltage(p);
+                // 没有队伍但有电压的玩家也要上报：电压是独立信息，
+                // 若因为「没队伍就跳过」会漏掉新玩家（单人队默认没名字）。
+                if ((team == null || team.isEmpty()) && (voltage == null || voltage.isEmpty())) continue;
+                out.put(p.getCommandSenderName(),
+                        (team == null ? "" : team) + "\t"
+                        + (color == null ? "" : color) + "\t"
+                        + (voltage == null ? "" : voltage));
             }
         } catch (Throwable t) {
             return null;
