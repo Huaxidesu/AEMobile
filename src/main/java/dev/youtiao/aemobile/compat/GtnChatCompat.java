@@ -47,6 +47,10 @@ public final class GtnChatCompat {
     /** {@code TeamInfo.of(EntityPlayerMP)} / {@code TeamInfo.available()} */
     private static Method mTeamOf;
     private static Method mTeamAvailable;
+    /** {@code VoltageInfo.label(UUID)} */
+    private static Method mVoltageLabel;
+    /** {@code VoltageInfo.refresh(EntityPlayer)}，用于在读取前确保缓存已建立 */
+    private static Method mVoltageRefresh;
     /** {@code ChatFormat.worldName(EntityPlayerMP)} */
     private static Method mWorldOf;
     /** {@code Config.serverDisplay} / {@code Config.relayEnabled} */
@@ -91,6 +95,13 @@ public final class GtnChatCompat {
             mTeamAvailable = method(teamInfo, "available");
         } catch (Throwable ignored) {
             // 没有队伍信息
+        }
+        try {
+            Class<?> voltage = Class.forName("com.huaxidesu.gtnchat.chat.VoltageInfo");
+            mVoltageLabel = method(voltage, "label", java.util.UUID.class);
+            mVoltageRefresh = method(voltage, "refresh", net.minecraft.entity.player.EntityPlayer.class);
+        } catch (Throwable ignored) {
+            // 没装 AEMobileChat 或版本过旧：不显示电压
         }
         try {
             Class<?> fmt = Class.forName("com.huaxidesu.gtnchat.chat.ChatFormat");
@@ -262,6 +273,49 @@ public final class GtnChatCompat {
             return "";
         }
     }
+
+    /**
+     * 玩家的电压档位标签，形如 {@code §eHV}（带 GT 原生颜色）。
+     *
+     * <p>数据来自 AEMobileChat 的 {@code VoltageInfo}，它按 BetterQuesting 的主线里程碑任务
+     * 判定玩家所处档位。没装 AEMobileChat 或它读不到任务库时返回空串。
+     */
+    public static String voltage(EntityPlayerMP player) {
+        check();
+        if (mVoltageLabel == null || player == null) return "";
+        try {
+            // 只读缓存：BetterQuesting 的读操作无锁，必须主线程查，
+            // 而队伍表上报跑在后台线程。缓存由 SuTabReporter 的主线程 tick 预先填好
+            // （见 SuTabReporter.Listener#onTick），这里直接读，不要在这里触发计算。
+            Object label = mVoltageLabel.invoke(null, player.getUniqueID());
+            return label == null ? "" : String.valueOf(label);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 在主线程预先算好电压缓存，供后台的上报线程读取。
+     *
+     * <p>BetterQuesting 的任务库读操作无锁，只能在主线程查；而队伍表上报在后台线程。
+     * 由 {@link com.youtiao.aemobile.compat.SuTabReporter} 的 tick 调用本方法，
+     * 把结果写进 AEMobileChat 的缓存，上报线程再 {@link #voltage} 读缓存即可。
+     */
+    public static void primeVoltage(EntityPlayerMP player) {
+        check();
+        if (mVoltageRefresh == null || player == null) return;
+        try {
+            mVoltageRefresh.invoke(null, player);
+        } catch (Throwable t) {
+            if (!voltageProbeLogged) {
+                voltageProbeLogged = true;
+                dev.youtiao.aemobile.AEMobile.warn("[AEMobile] 电压计算失败: " + t);
+            }
+        }
+    }
+
+    /** 电压计算失败只报一次，避免每次 tick 刷屏 */
+    private static volatile boolean voltageProbeLogged;
 
     /**
      * 玩家所属队伍的颜色码字符（{@code 9} / {@code b} 这样，不带 {@code §}）。
