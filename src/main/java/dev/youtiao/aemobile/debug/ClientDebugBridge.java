@@ -124,7 +124,12 @@ public final class ClientDebugBridge {
             }
         }
         try {
-            cpw.mods.fml.client.FMLClientHandler.instance().connectToServer(
+            cpw.mods.fml.client.FMLClientHandler handler = cpw.mods.fml.client.FMLClientHandler.instance();
+            // Forge 的 serverDataTag 只在「打开多人游戏列表」时由 setupServerList 初始化，
+            // 主菜单直接调用 connectToServer 会因该字段为 null 抛空指针（实测 3.7.5）。
+            // 这里补一次初始化，语义等价于先打开一次多人游戏界面。
+            handler.setupServerList();
+            handler.connectToServer(
                 mc.currentScreen,
                 new net.minecraft.client.multiplayer.ServerData("aemobile-test", host + ":" + port));
             return "connecting " + host + ":" + port;
