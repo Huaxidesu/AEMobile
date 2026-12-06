@@ -78,18 +78,43 @@ public final class MonitorRegistry {
         NBTTagCompound persisted = data.getCompoundTag(EntityPlayer.PERSISTED_NBT_TAG);
         NBTTagList list = persisted.getTagList(MONITORS_KEY, 8);
         String key = posKey(dimid, x, y, z);
+        boolean known = false;
         for (int i = 0; i < list.tagCount(); i++) {
-            if (key.equals(list.getStringTagAt(i))) return;
+            if (key.equals(list.getStringTagAt(i))) {
+                known = true;
+                break;
+            }
         }
-        list.appendTag(new NBTTagString(key));
-        persisted.setTag(MONITORS_KEY, list);
-        data.setTag(EntityPlayer.PERSISTED_NBT_TAG, persisted);
+        if (!known) {
+            list.appendTag(new NBTTagString(key));
+            persisted.setTag(MONITORS_KEY, list);
+            data.setTag(EntityPlayer.PERSISTED_NBT_TAG, persisted);
+        }
+        // 独立文件里也记一份：坐标与码同源，重启时不依赖玩家存档时机
+        UUID owner = player.getUniqueID();
+        if (owner != null) TokenStore.addMonitor(owner, key);
     }
 
     /** 把 token 绑定到 owner（放置监控器 / 重置 / 启动恢复时调） */
     public static void bindToken(String token, UUID owner) {
         if (token == null || token.isEmpty() || owner == null) return;
         TOKEN_OWNER.put(token.toUpperCase(Locale.ROOT), owner);
+    }
+
+    /**
+     * 新码生成时调用：登记进内存表并<b>立即写进 tokens.json</b>。
+     *
+     * <p>放置监控器走这条路径，不必等玩家存档 —— 这正是原来「放下监控器后
+     * 未存档即重启，App 拿到正确密码也被拒」的成因。
+     */
+    public static void publishToken(UUID owner, String token, String name) {
+        if (owner == null || token == null || token.isEmpty()) return;
+        String t = token.toUpperCase(Locale.ROOT);
+        AuthTokens.register(t);
+        BY_OWNER.put(owner, t);
+        TOKEN_OWNER.put(t, owner);
+        if (name != null && !name.isEmpty()) LAST_NAME.put(owner, name);
+        TokenStore.put(owner, t, name);
     }
 
     /** 记住玩家最后登录名，离线点歌时用 */
@@ -236,6 +261,12 @@ public final class MonitorRegistry {
             if (!old.isEmpty()) TOKEN_OWNER.remove(old);
             TOKEN_OWNER.put(next, owner);
             rememberName(player);
+            // 立即落盘：换码后若进程异常退出，旧码不该在下次启动时「复活」
+            TokenStore.put(owner, next, player.getCommandSenderName());
+            for (TileAEMonitor.PosTuple p : coords) {
+                TokenStore.addMonitor(owner, posKey(p.getDimid(), p.getX(), p.getY(), p.getZ()));
+            }
+            TokenStore.flush();
         }
         restamp(coords, next);
         return new Reset(old, next, coords.size());
@@ -282,26 +313,48 @@ public final class MonitorRegistry {
      * {@code AUTH_FAILED}（2026-12-07 在实际服务器上遇到：地址与端口全部可达，
      * 测试连接显示就绪，获取网络列表却失败）。
      *
-     * <p>登录时的内存 NBT 才是权威来源，因此每次登录都补一次登记。必须在主线程调。
+     * <p><b>优先级</b>：{@code tokens.json} &gt; 玩家 NBT。文件在生成/重置时立即落盘，
+     * 是最新状态；玩家 NBT 只在存档时更新，重置过码的玩家身上可能还留着旧码，
+     * 若让 NBT 覆盖文件，旧码就会复活。因此登录时只在文件里没有该玩家时才用 NBT 补建，
+     * 监控器坐标则取两边的并集。必须在主线程调。
      */
     public static void registerFromPlayer(EntityPlayer player) {
         if (player == null) return;
         try {
+            UUID owner = player.getUniqueID();
+            if (owner == null) return;
             NBTTagCompound data = player.getEntityData();
             NBTTagCompound persisted = data.getCompoundTag(EntityPlayer.PERSISTED_NBT_TAG);
             String token = persisted.getString(TOKEN_KEY);
             if (token == null || token.isEmpty()) return;
             token = token.toUpperCase(Locale.ROOT);
-            AuthTokens.register(token);
-            UUID owner = player.getUniqueID();
-            if (owner == null) return;
-            BY_OWNER.put(owner, token);
-            TOKEN_OWNER.put(token, owner);
+
+            // 方向很重要：**以 tokens.json 为准**。玩家 NBT 只在存档时更新，
+            // 重置过码的玩家 NBT 里可能还是旧码；若让 NBT 覆盖文件，旧码就复活了。
+            TokenStore.Entry stored = TokenStore.get(owner);
+            String effective = (stored != null && stored.token != null && !stored.token.isEmpty())
+                    ? stored.token : token;
+
+            AuthTokens.register(effective);
+            BY_OWNER.put(owner, effective);
+            TOKEN_OWNER.put(effective, owner);
             rememberName(player);
+
+            // 监控器坐标以两边的并集为准（文件里可能有 NBT 还没写到的）
+            List<String> positions = new ArrayList<String>();
+            if (stored != null) positions.addAll(stored.monitors);
             NBTTagList list = persisted.getTagList(MONITORS_KEY, 8);
             for (int i = 0; i < list.tagCount(); i++) {
-                addMonitor(token, list.getStringTagAt(i));
+                String pos = list.getStringTagAt(i);
+                if (!positions.contains(pos)) positions.add(pos);
             }
+            for (String pos : positions) addMonitor(effective, pos);
+
+            // 文件里还没有这个玩家（首次升级 / 文件被删）：用 NBT 的码补建
+            if (stored == null) {
+                TokenStore.put(owner, effective, player.getCommandSenderName());
+            }
+            for (String pos : positions) TokenStore.addMonitor(owner, pos);
         } catch (Throwable t) {
             AEMobile.debug("[AEMobile] 登录补登记 token 失败：" + t);
         }
@@ -310,67 +363,93 @@ public final class MonitorRegistry {
     // ------------------------------------------------------------ 启动恢复
 
     /**
-     * 扫 playerdata，重建 token 表 + 监控器坐标表。**不加载区块**（区块留给第一次查询时按需加载）。
-     * 必须在主线程调（{@code CommonProxy.serverStarted}）。
+     * 重建鉴权表：<b>优先读 world/aemobile/tokens.json</b>，再扫 playerdata 补漏。
+     * **不加载区块**（区块留给第一次查询时按需加载）。必须在主线程调（{@code CommonProxy.serverStarted}）。
+     *
+     * <p>两个来源的取舍：tokens.json 在生成/重置时立即落盘，最接近真实状态；
+     * playerdata 只有存档时才更新，可能落后。所以先读文件，再用 playerdata 补齐
+     * 文件里没有的玩家（首次升级、或文件被删）。两边都有且不一致时以文件为准。
      */
     public static void loadFromPlayerData() {
         try {
             MinecraftServer server = MinecraftServer.getServer();
             if (server == null || server.getEntityWorld() == null) return;
             File worldDir = server.getEntityWorld().getSaveHandler().getWorldDirectory();
+            loadUserCache(worldDir.getParentFile());
+
+            // 1) 先读独立文件
+            TokenStore.init(worldDir);
+            int fromFile = 0;
+            for (TokenStore.Entry e : TokenStore.all()) {
+                adopt(e.owner, e.token, e.name, new ArrayList<String>(e.monitors));
+                fromFile++;
+            }
+
+            // 2) 再扫 playerdata 补漏（文件里没有的玩家）
+            int fromNbt = 0;
+            int monitors = 0;
             File dir = new File(worldDir, "playerdata");
             File[] files = dir.listFiles();
             if (files == null) {
-                AEMobile.warn("[AEMobile] 找不到 playerdata 目录，token 表只能等区块加载后再建");
-                return;
-            }
-            loadUserCache(worldDir.getParentFile());
-
-            int tokens = 0;
-            int monitors = 0;
-            for (File file : files) {
-                if (!file.getName().endsWith(".dat")) continue;
-                NBTTagCompound root;
-                try {
-                    FileInputStream in = new FileInputStream(file);
+                AEMobile.warn("[AEMobile] 找不到 playerdata 目录，token 表只能靠 tokens.json 与玩家登录恢复");
+            } else {
+                for (File f : files) {
+                    if (!f.getName().endsWith(".dat")) continue;
+                    NBTTagCompound root;
                     try {
-                        root = CompressedStreamTools.readCompressed(in);
-                    } finally {
-                        in.close();
+                        FileInputStream in = new FileInputStream(f);
+                        try {
+                            root = CompressedStreamTools.readCompressed(in);
+                        } finally {
+                            in.close();
+                        }
+                    } catch (Exception e) {
+                        continue; // 单个玩家数据坏掉不影响其他人
                     }
-                } catch (Exception e) {
-                    continue; // 单个玩家数据坏掉不影响其他人
-                }
-                if (root == null) continue;
-                // 注意层级：持久化 NBT 不在根上，而是 root.ForgeData.PlayerPersisted。
-                // （Entity.getEntityData() 读的是 "ForgeData"，PERSISTED_NBT_TAG 是它下面的键。
-                //   2026-10-28 在真实存档上验证过：直接读根始终获取不到。）
-                NBTTagCompound forgeData = root.getCompoundTag(FORGE_DATA_TAG);
-                if (!forgeData.hasKey(EntityPlayer.PERSISTED_NBT_TAG)) continue;
+                    if (root == null) continue;
+                    // 注意层级：持久化 NBT 不在根上，而是 root.ForgeData.PlayerPersisted。
+                    // （Entity.getEntityData() 读的是 "ForgeData"，PERSISTED_NBT_TAG 是它下面的键。
+                    //   2026-10-28 在真实存档上验证过：直接读根始终获取不到。）
+                    NBTTagCompound forgeData = root.getCompoundTag(FORGE_DATA_TAG);
+                    if (!forgeData.hasKey(EntityPlayer.PERSISTED_NBT_TAG)) continue;
 
-                NBTTagCompound persisted = forgeData.getCompoundTag(EntityPlayer.PERSISTED_NBT_TAG);
-                String token = persisted.getString(TOKEN_KEY);
-                if (token == null || token.isEmpty()) continue;
-                token = token.toUpperCase(Locale.ROOT);
-                AuthTokens.register(token);
-                UUID owner = ownerOf(file);
-                if (owner != null) {
-                    BY_OWNER.put(owner, token);
-                    TOKEN_OWNER.put(token, owner);
+                    NBTTagCompound persisted = forgeData.getCompoundTag(EntityPlayer.PERSISTED_NBT_TAG);
+                    String token = persisted.getString(TOKEN_KEY);
+                    if (token == null || token.isEmpty()) continue;
+                    token = token.toUpperCase(Locale.ROOT);
+                    UUID owner = ownerOf(f);
+                    if (owner == null) continue;
+                    // 文件里已有该玩家：以文件为准，跳过
+                    if (BY_OWNER.containsKey(owner)) continue;
+
                     String lastName = persisted.getString(LAST_NAME_KEY);
-                    if (lastName != null && !lastName.isEmpty()) LAST_NAME.put(owner, lastName);
-                }
-                tokens++;
-
-                NBTTagList list = persisted.getTagList(MONITORS_KEY, 8);
-                for (int i = 0; i < list.tagCount(); i++) {
-                    if (addMonitor(token, list.getStringTagAt(i))) monitors++;
+                    List<String> positions = new ArrayList<String>();
+                    NBTTagList list = persisted.getTagList(MONITORS_KEY, 8);
+                    for (int i = 0; i < list.tagCount(); i++) positions.add(list.getStringTagAt(i));
+                    adopt(owner, token, lastName, positions);
+                    // 迁移进独立文件，下次启动就不必再扫这一条
+                    TokenStore.put(owner, token, lastName);
+                    for (String pos : positions) TokenStore.addMonitor(owner, pos);
+                    monitors += positions.size();
+                    fromNbt++;
                 }
             }
-            AEMobile.info("[AEMobile] playerdata 恢复完成：" + tokens + " 个 token / " + monitors + " 个监控器坐标");
+            AEMobile.info("[AEMobile] 绑定码恢复完成：tokens.json " + fromFile
+                    + " 个 / playerdata 补 " + fromNbt + " 个 / 监控器坐标 " + monitors + " 个");
         } catch (Throwable t) {
-            AEMobile.error("[AEMobile] 从 playerdata 恢复 token 失败：" + t);
+            AEMobile.error("[AEMobile] 恢复 token 失败：" + t);
         }
+    }
+
+    /** 把一条记录装进内存的三张表（owner→token、token→owner、名字、监控器坐标） */
+    private static void adopt(UUID owner, String token, String name, List<String> positions) {
+        if (owner == null || token == null || token.isEmpty()) return;
+        String t = token.toUpperCase(Locale.ROOT);
+        AuthTokens.register(t);
+        BY_OWNER.put(owner, t);
+        TOKEN_OWNER.put(t, owner);
+        if (name != null && !name.isEmpty()) LAST_NAME.put(owner, name);
+        for (String pos : positions) addMonitor(t, pos);
     }
 
     /** 解析 "dimid,x,y,z" 并登记到 tilesInTheWorld；格式不对返回 false */
