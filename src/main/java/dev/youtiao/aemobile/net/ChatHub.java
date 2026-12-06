@@ -288,6 +288,9 @@ public final class ChatHub {
             // 成就基线：进服前就已经解锁的不算「这次拿到的」，先记下来。
             // 和进出提示无关，所以放在配置判断之前。
             if (event.player instanceof EntityPlayerMP) primeAchievements((EntityPlayerMP) event.player);
+            // 登录时补登记绑定码：启动扫描读的是磁盘上「上次存档时」的 NBT，
+            // 可能还没有这枚 token，不补这一步 App 会收到 AUTH_FAILED（见 MonitorRegistry）
+            if (event.player != null) dev.youtiao.aemobile.net.MonitorRegistry.registerFromPlayer(event.player);
             if (!Config.chatEnabled || !Config.chatJoinLeave || !hasSubscribers()) return;
             if (event.player == null) return;
             String name = event.player.getCommandSenderName();

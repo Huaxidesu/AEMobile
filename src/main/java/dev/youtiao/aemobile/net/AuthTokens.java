@@ -89,6 +89,11 @@ public final class AuthTokens {
         return token != null && !token.isEmpty() && ALL.contains(token.toUpperCase(Locale.ROOT));
     }
 
+    /** 当前已登记的 token 数量。仅用于鉴权失败时判断「表是空的」还是「密码不对」。 */
+    public static int count() {
+        return ALL.size();
+    }
+
     /** 停止服务器/切换世界时清空整张表，避免不同存档的 token 串档 */
     public static void clear() {
         ALL.clear();
