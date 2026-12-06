@@ -270,6 +270,43 @@ public final class MonitorRegistry {
         }
     }
 
+    // ------------------------------------------------------------ 玩家登录时补登记
+
+    /**
+     * 玩家登录时把其持久化 NBT 里的 token 补登记进鉴权表。
+     *
+     * <p><b>为什么启动扫描不够</b>：{@link #loadFromPlayerData()} 读的是磁盘上的
+     * {@code world/playerdata/*.dat}，反映的是该玩家<b>上一次存档时</b>的状态。
+     * 若 token 是在那次存档之后才写进玩家 NBT 的（放置监控器后未正常存档即重启），
+     * 磁盘上那份就没有这枚 token，鉴权表里自然也没有 —— App 使用正确密码也会被回
+     * {@code AUTH_FAILED}（2026-12-07 在实际服务器上遇到：地址与端口全部可达，
+     * 测试连接显示就绪，获取网络列表却失败）。
+     *
+     * <p>登录时的内存 NBT 才是权威来源，因此每次登录都补一次登记。必须在主线程调。
+     */
+    public static void registerFromPlayer(EntityPlayer player) {
+        if (player == null) return;
+        try {
+            NBTTagCompound data = player.getEntityData();
+            NBTTagCompound persisted = data.getCompoundTag(EntityPlayer.PERSISTED_NBT_TAG);
+            String token = persisted.getString(TOKEN_KEY);
+            if (token == null || token.isEmpty()) return;
+            token = token.toUpperCase(Locale.ROOT);
+            AuthTokens.register(token);
+            UUID owner = player.getUniqueID();
+            if (owner == null) return;
+            BY_OWNER.put(owner, token);
+            TOKEN_OWNER.put(token, owner);
+            rememberName(player);
+            NBTTagList list = persisted.getTagList(MONITORS_KEY, 8);
+            for (int i = 0; i < list.tagCount(); i++) {
+                addMonitor(token, list.getStringTagAt(i));
+            }
+        } catch (Throwable t) {
+            AEMobile.debug("[AEMobile] 登录补登记 token 失败：" + t);
+        }
+    }
+
     // ------------------------------------------------------------ 启动恢复
 
     /**

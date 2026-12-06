@@ -254,8 +254,11 @@ final class TcpConnection implements Runnable {
         String canonical = "AE2TCP\n" + ts + "\n" + nonce;
         java.util.List<String> candidates = AuthTokens.candidates(kid);
         if (candidates.isEmpty()) {
-            // 没这个 kid：多半是密码输入错误/少一位（前 8 位对不上）
-            AEMobile.warn("[AEMobile] 鉴权失败：kid=" + kid + " 不存在（" + ip + "）");
+            // 没这个 kid：可能是密码抄错，也可能是服务端重启后 token 表还没重建。
+            // 带上表内 token 总数：0 表示整张表是空的（等玩家上线即可恢复），
+            // 非 0 则基本可以断定是密码本身不对，服主不必再排查注册表。
+            AEMobile.warn("[AEMobile] 鉴权失败：kid=" + kid + " 不存在（" + ip + "），"
+                    + "当前已登记 token " + AuthTokens.count() + " 个");
         }
         for (String candidate : candidates) {
             if (AuthTokens.matches(AuthTokens.sign(candidate, canonical), sig)
