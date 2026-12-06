@@ -117,6 +117,9 @@ public class CommonProxy {
         dev.youtiao.aemobile.net.ChatHub.stop();
         dev.youtiao.aemobile.metrics.TickStats.get().reset();
         // 单机切世界是同一个 JVM：不清表会把上一张存档的 token 带进下一张
+        // 先落盘再清表：异常路径上可能有改动还没写进 tokens.json
+        dev.youtiao.aemobile.net.TokenStore.flush();
+        dev.youtiao.aemobile.net.TokenStore.clear();
         dev.youtiao.aemobile.net.AuthTokens.clear();
         dev.youtiao.aemobile.net.MonitorRegistry.clear();
         dev.youtiao.aemobile.blocks.TileAEMonitor.tilesInTheWorld.clear();

@@ -62,8 +62,10 @@ public class BlockAEMonitor extends Block implements ITileEntityProvider {
 
                 String token = tokenOf(player);
                 tileEntity.setToken(token);
-                dev.youtiao.aemobile.net.AuthTokens.register(token);
-                dev.youtiao.aemobile.net.MonitorRegistry.bindToken(token, player.getUniqueID());
+                // publishToken 一并完成「登记内存表 + 立即写进 world/aemobile/tokens.json」，
+                // 不必等玩家存档：否则放下监控器后未存档即重启，App 拿到正确密码也会被拒
+                dev.youtiao.aemobile.net.MonitorRegistry.publishToken(
+                        player.getUniqueID(), token, player.getCommandSenderName());
                 dev.youtiao.aemobile.net.MonitorRegistry.rememberName(player);
                 TileAEMonitor.tilesInTheWorld.computeIfAbsent(token, (e) -> java.util.concurrent.ConcurrentHashMap.newKeySet());
                 TileAEMonitor.tilesInTheWorld.get(token).add(tileEntity.getPosTuple());
