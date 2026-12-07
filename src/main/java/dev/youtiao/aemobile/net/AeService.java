@@ -1,6 +1,6 @@
 package dev.youtiao.aemobile.net;
 
-import appeng.crafting.v2.CraftingJobV2;
+import appeng.api.networking.crafting.ICraftingJob;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.youtiao.aemobile.AEMobile;
 import dev.youtiao.aemobile.Config;
@@ -271,7 +271,8 @@ public final class AeService {
                     Json.longOf(p, "count", 0),
                     Json.intOf(p, "cpuId", -1),
                     Json.strOf(p, "nbt", ""),
-                    Json.boolOf(p, "allowMissing", false)));
+                    Json.boolOf(p, "allowMissing", false),
+                    Json.intOf(p, "lite", -1)));
             return r.isSucceed() ? ok(r.getBody()) : fail(r.getMessage());
         }
         return fail("UNKNOWN_OP:" + op);
@@ -427,7 +428,8 @@ public final class AeService {
             long count = Json.longOf(p, "count", 0);
             String nbt = Json.strOf(p, "nbt", "");
 
-            CraftingJobV2 job = tile.generateCraftingPlan(item, meta, nbt, count);
+            // lite 三态：-1 跟随网络默认，0 关闭，1 开启（与游戏内合成面板的轻量合成开关同源）
+            ICraftingJob job = tile.generateCraftingPlan(item, meta, nbt, count, Json.intOf(p, "lite", -1));
             if (job == null) {
                 sink.fail("PLAN_FAILED");
                 return;
