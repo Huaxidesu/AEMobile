@@ -16,6 +16,9 @@ import appeng.api.storage.IMEMonitor;
 import appeng.api.storage.data.IAEFluidStack;
 import appeng.api.storage.data.IAEItemStack;
 import appeng.api.storage.data.IAEStack;
+import appeng.api.networking.IGrid;
+import appeng.api.networking.security.BaseActionSource;
+import appeng.crafting.fast.CraftingJobFast;
 import appeng.crafting.v2.CraftingJobV2;
 import appeng.me.GridAccessException;
 import appeng.me.cache.CraftingGridCache;
@@ -40,6 +43,7 @@ import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTBase;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.util.ForgeDirection;
 import org.apache.commons.lang3.tuple.Pair;
@@ -209,13 +213,17 @@ public class TileAEMonitor extends TileEntity {
 
         private String nbt;
 
-        public CraftRequest(String item_name, int meta, long count, int cpuId, String nbt, boolean allowMissing) {
+        /** 轻量合成三态：-1 跟随网络默认，0 关闭，1 开启（与游戏内合成面板的开关同源） */
+        private int lite;
+
+        public CraftRequest(String item_name, int meta, long count, int cpuId, String nbt, boolean allowMissing, int lite) {
             this.item_name = item_name;
             this.meta = meta;
             this.count = count;
             this.cpuId = cpuId;
             this.allowMissing = allowMissing;
             this.nbt = nbt;
+            this.lite = lite;
         }
 
         public String getItem_name() {
@@ -236,6 +244,10 @@ public class TileAEMonitor extends TileEntity {
 
         public boolean isAllowMissing() {
             return allowMissing;
+        }
+
+        public int getLite() {
+            return lite;
         }
     }
 
@@ -784,7 +796,7 @@ public class TileAEMonitor extends TileEntity {
         }
     }
 
-    public Response<CraftPlan> populatePlan(CraftingJobV2 iCraftingJob) {
+    public Response<CraftPlan> populatePlan(ICraftingJob iCraftingJob) {
         // 必须用 IAEStackList（物品+流体混合列表），不能用 ItemList（物品专用）：
         // CraftingJobV2.populatePlan 会遍历所有已解析任务，把任务里「从网络提取的输入」
         // 写入这个 sink —— 流体配方的任务（ExtractItemResolver 等）会写入 AEFluidStack，
@@ -873,21 +885,48 @@ public class TileAEMonitor extends TileEntity {
      * NetworkMonitor 的存储列表（ItemList.resetStatus），而 ItemList 内部的 fastutil 集合
      * 不是线程安全的 —— 在 TCP 线程访问会破坏主线程正在使用的列表（2026-10-28 崩服事故）。
      */
-    public CraftingJobV2 generateCraftingPlan(String item, int meta, String nbt, long count)
+    public ICraftingJob generateCraftingPlan(String item, int meta, String nbt, long count, int lite)
             throws ExecutionException, InterruptedException {
-        FutureTask<CraftingJobV2> ft = new FutureTask<>(() -> {
+        FutureTask<ICraftingJob> ft = new FutureTask<>(() -> {
             TileEntity tileEntity = worldObj.getTileEntity(xCoord + directionAETile.offsetX, yCoord + directionAETile.offsetY, zCoord + directionAETile.offsetZ);
             IGridProxyable gridProxyable = (IGridProxyable) tileEntity;
             try {
                 // 目标可能是物品 / 流体 / 源质，见 buildTargetStack
                 IAEStack<?> target = buildTargetStack(item, meta, nbt, count);
-                return new CraftingJobV2(worldObj, gridProxyable.getProxy().getGrid(), new MachineSource((IActionHost) gridProxyable.getProxy().getMachine()), target, CraftingMode.STANDARD, null);
+                IGrid grid = gridProxyable.getProxy().getGrid();
+                BaseActionSource source = new MachineSource((IActionHost) gridProxyable.getProxy().getMachine());
+                // 轻量合成用的就是官方 CraftingGridCache.beginCraftingJob 在 liteMode=true 时
+                // 内部构造的那个类，与游戏内 AE 终端的开关同源，这里不另写任何算法
+                if (resolveLiteMode(lite, grid)) {
+                    return newFastJob(worldObj, grid, source, target, CraftingMode.STANDARD);
+                }
+                return new CraftingJobV2(worldObj, grid, source, target, CraftingMode.STANDARD, null);
             } catch (GridAccessException e) {
                 throw new RuntimeException(e);
             }
         });
         tasks.add(ft);
         return ft.get();
+    }
+
+    /**
+     * 解析轻量合成的三态开关：-1 跟随网络默认（读 AE2 自己维护的网络级开关，与游戏内一致），
+     * 0 强制关闭，1 强制开启。数值本身由 {@code CraftingGridCache} 保存，这里只读取。
+     */
+    /**
+     * 构造官方快速计划对象。目标栈的类型是通配的 {@code IAEStack<?>}，而 CraftingJobFast 的泛型参数
+     * 就是目标栈自身的类型，编译器推不出来，所以这里按原始类型构造一次，调用点统一按 {@code ICraftingJob} 使用。
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static ICraftingJob newFastJob(World world, IGrid grid, BaseActionSource src, IAEStack<?> target, CraftingMode mode) {
+        return new CraftingJobFast(world, grid, src, target, mode, null);
+    }
+
+    private boolean resolveLiteMode(int lite, IGrid grid) {
+        if (lite == 1) return true;
+        if (lite == 0) return false;
+        ICraftingGrid cg = grid.getCache(ICraftingGrid.class);
+        return cg instanceof CraftingGridCache && ((CraftingGridCache) cg).getLiteCraftingDefault();
     }
 
     /** 一片模拟的结果：done=true 表示算完了，否则 resolved 是本片结束时的已解析任务数 */
@@ -905,13 +944,25 @@ public class TileAEMonitor extends TileEntity {
      * 跑一片模拟（1500 个节点）。同样**必须在主线程**：simulateFor 会读写 AE2 的
      * 合成上下文 / 存储快照，和 tick 里的其它机器（等级维持器、售货机上链舱）抢同一批集合。
      */
-    public PlanShard simulatePlanShard(CraftingJobV2 job, int nodes) throws ExecutionException, InterruptedException {
+    public PlanShard simulatePlanShard(ICraftingJob job, int nodes) throws ExecutionException, InterruptedException {
         FutureTask<PlanShard> ft = new FutureTask<>(() -> {
+            // 轻量合成的官方实现（CraftingJobFast）在第一次 simulateFor 里一次性算完，之后一直返回 false
             boolean more = job.simulateFor(nodes);
-            return new PlanShard(!more, job.getContext().getResolvedTasks().size());
+            return new PlanShard(!more, resolvedTaskCount(job));
         });
         tasks.add(ft);
         return ft.get();
+    }
+
+    /** 已解析任务数：两种官方计划实现都把上下文放在 getContext()，对外的统计方法一致 */
+    private static int resolvedTaskCount(ICraftingJob job) {
+        if (job instanceof CraftingJobV2) {
+            return ((CraftingJobV2) job).getContext().getResolvedTasks().size();
+        }
+        if (job instanceof CraftingJobFast) {
+            return ((CraftingJobFast<?>) job).getContext().getResolvedTasks().size();
+        }
+        return 0;
     }
 
     public Response<Collection<CraftTaskItem>> getCraftingStatus(int cpuIndex) {
@@ -1021,24 +1072,33 @@ public class TileAEMonitor extends TileEntity {
                 // 否则「计划能算、下单却按物品去下」会直接失败）
                 IAEStack<?> target = buildTargetStack(request.item_name, request.meta, request.getNbt(), request.count);
                 ICraftingGrid finalCg = cg;
+                final IAEStack<?> finalTarget = target;
+                final IGrid finalGrid = gridProxyable.getProxy().getGrid();
+                final BaseActionSource finalSource = new MachineSource((IActionHost) gridProxyable.getProxy().getMachine());
+                final CraftingMode finalMode = request.allowMissing ? CraftingMode.IGNORE_MISSING : CraftingMode.STANDARD;
+                final boolean liteMode = finalCg instanceof CraftingGridCache && resolveLiteMode(request.getLite(), finalGrid);
+                // 快速计划在构造后第一次 simulateFor 就会同步算完，必须放进主线程任务：
+                // AE2 的 ItemList / 合成上下文不是线程安全的（2026-10-28 崩服事故）
+                FutureTask<ICraftingJob> liteTask = new FutureTask<>(() -> {
+                    ICraftingJob fastJob = newFastJob(worldObj, finalGrid, finalSource, finalTarget, finalMode);
+                    fastJob.simulateFor(0); // 官方快速计划一次算完，同时得出 byteCost 与缺料清单
+                    return fastJob;
+                });
                 Future<ICraftingJob> jobFuture;
-                if (finalCg instanceof CraftingGridCache) {
-
+                if (liteMode) {
+                    tasks.add(liteTask);
+                    jobFuture = liteTask;
+                } else if (finalCg instanceof CraftingGridCache) {
                     jobFuture = ((CraftingGridCache) finalCg).beginCraftingJob(
                             worldObj,
-                            gridProxyable.getProxy().getGrid(),
-                            new MachineSource((IActionHost) gridProxyable.getProxy().getMachine()),
-                            target,
-                            request.allowMissing ? CraftingMode.IGNORE_MISSING : CraftingMode.STANDARD,
-                            false, // liteMode=false: 走完整 CraftingJobV2 计算
+                            finalGrid,
+                            finalSource,
+                            finalTarget,
+                            finalMode,
+                            false, // 完整计划走 CraftingJobV2，由 TickHandler 分片模拟
                             null);
                 } else {
-                    jobFuture = finalCg.beginCraftingJob(
-                            worldObj,
-                            gridProxyable.getProxy().getGrid(),
-                            new MachineSource((IActionHost) gridProxyable.getProxy().getMachine()),
-                            target,
-                            null);
+                    jobFuture = finalCg.beginCraftingJob(worldObj, finalGrid, finalSource, finalTarget, null);
                 }
                 int i = 0;
                 CraftingCPUCluster selected = null;
