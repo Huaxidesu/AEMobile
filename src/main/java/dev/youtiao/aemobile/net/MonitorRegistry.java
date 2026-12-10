@@ -157,7 +157,9 @@ public final class MonitorRegistry {
         try {
             File file = new File(root, "usercache.json");
             if (!file.isFile()) return;
-            JsonNode arr = new ObjectMapper().readTree(file);
+            ObjectMapper m = Json.mapper();
+            if (m == null) return;
+            JsonNode arr = m.readTree(file);
             if (arr == null || !arr.isArray()) return;
             for (JsonNode n : arr) {
                 String name = n.path("name").asText("");
