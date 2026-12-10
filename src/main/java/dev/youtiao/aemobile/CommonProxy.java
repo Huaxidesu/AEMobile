@@ -118,11 +118,29 @@ public class CommonProxy {
         dev.youtiao.aemobile.metrics.TickStats.get().reset();
         // 单机切世界是同一个 JVM：不清表会把上一张存档的 token 带进下一张
         // 先落盘再清表：异常路径上可能有改动还没写进 tokens.json
-        dev.youtiao.aemobile.net.TokenStore.flush();
+        //
+        // 单人游戏（集成服务器）与客户端包：不碰 TokenStore 的落盘路径。
+        // 客户端包按体积移除了 Jackson（tools/make_client_jar.py），这条路径在
+        // 3.7.7 及更早版本会抛 NoClassDefFoundError 使玩家退出存档时崩溃。
+        // TokenStore 本身已改为延迟取 Jackson，这里再拦一层：单人游戏不写
+        // world/aemobile/tokens.json（那套持久化只服务于专用服务器的 App 鉴权）。
+        if (isDedicated()) {
+            dev.youtiao.aemobile.net.TokenStore.flush();
+        }
         dev.youtiao.aemobile.net.TokenStore.clear();
         dev.youtiao.aemobile.net.AuthTokens.clear();
         dev.youtiao.aemobile.net.MonitorRegistry.clear();
         dev.youtiao.aemobile.blocks.TileAEMonitor.tilesInTheWorld.clear();
+    }
+
+    /** 当前是否为专用服务器；取不到时按「否」处理，宁可少做也不让退出流程抛异常 */
+    private static boolean isDedicated() {
+        try {
+            net.minecraft.server.MinecraftServer mcServer = net.minecraft.server.MinecraftServer.getServer();
+            return mcServer != null && mcServer.isDedicatedServer();
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public void serverStopped(FMLServerStoppedEvent event) {

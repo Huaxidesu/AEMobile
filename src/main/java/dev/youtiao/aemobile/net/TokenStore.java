@@ -43,9 +43,36 @@ public final class TokenStore {
     public static final String FILE_NAME = "tokens.json";
     private static final int SCHEMA = 1;
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    /**
+     * Jackson 延迟创建。
+     *
+     * <p><b>不能写成静态字段初始化</b>：客户端包（{@code tools/make_client_jar.py}）移除了
+     * Jackson 以省下 2 MB，而静态字段初始化会在类加载时就 new 出 ObjectMapper —— 单人游戏
+     * 退出时 {@code serverStopping} 调用 {@link #flush()}，类一加载就抛
+     * {@code NoClassDefFoundError}，表现为「退出单人存档即崩溃」。
+     * 改为首次真正读写文件时才创建：类加载不再依赖 Jackson，客户端缺少该库时只是
+     * 不再持久化 tokens.json（单人游戏本来也不需要）。
+     */
+    private static ObjectMapper mapper;
+    /** Jackson 不可用（客户端包）时置位，避免每次调用都重新尝试并刷日志 */
+    private static boolean mapperUnavailable;
+
     /** 保存写入与读取的互斥；写操作很少（放置、重置、登录），不需要更细的粒度 */
     private static final Object LOCK = new Object();
+
+    /** 取 Jackson 实例；客户端包没有这个库时返回 null，调用方按「不持久化」处理 */
+    private static ObjectMapper mapper() {
+        if (mapper != null) return mapper;
+        if (mapperUnavailable) return null;
+        try {
+            mapper = new ObjectMapper();
+            return mapper;
+        } catch (Throwable t) {
+            mapperUnavailable = true;
+            AEMobile.warn("[AEMobile] 当前环境没有 Jackson，绑定码文件将不写入磁盘：" + t);
+            return null;
+        }
+    }
 
     /** 一条玩家记录；字段可变，改动后置 dirty 再落盘 */
     public static final class Entry {
@@ -83,8 +110,10 @@ public final class TokenStore {
             dirty = false;
             file = worldDir == null ? null : new File(new File(worldDir, DIR_NAME), FILE_NAME);
             if (file == null || !file.isFile()) return;
+            ObjectMapper jackson = mapper();
+            if (jackson == null) return;
             try {
-                JsonNode root = MAPPER.readTree(file);
+                JsonNode root = jackson.readTree(file);
                 Iterator<Map.Entry<String, JsonNode>> it = root.path("players").fields();
                 while (it.hasNext()) {
                     Map.Entry<String, JsonNode> node = it.next();
@@ -175,8 +204,10 @@ public final class TokenStore {
     public static void save() {
         synchronized (LOCK) {
             if (!dirty || file == null) return;
+            ObjectMapper m = mapper();
+            if (m == null) return;
             try {
-                ObjectNode root = MAPPER.createObjectNode();
+                ObjectNode root = m.createObjectNode();
                 root.put("schema", SCHEMA);
                 ObjectNode players = root.putObject("players");
                 for (Entry e : ENTRIES.values()) {
@@ -192,7 +223,7 @@ public final class TokenStore {
                     return;
                 }
                 File tmp = new File(file.getPath() + ".tmp");
-                MAPPER.writerWithDefaultPrettyPrinter().writeValue(tmp, root);
+                m.writerWithDefaultPrettyPrinter().writeValue(tmp, root);
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 dirty = false;
             } catch (Throwable t) {
