@@ -44,6 +44,7 @@ import net.minecraft.nbt.NBTBase;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.World;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.util.ForgeDirection;
 import org.apache.commons.lang3.tuple.Pair;
@@ -1061,6 +1062,55 @@ public class TileAEMonitor extends TileEntity {
         }
     }
 
+    /**
+     * 提交前的 CPU 自查，返回错误码；没问题返回 null。
+     *
+     * <p>AE2 的 {@code submitJob} 失败时只给一句英文原文，App 无法据此区分
+     * 「容量不足」「CPU 忙」「缺料」。这里提前判定，让 App 能给出可操作的提示。
+     *
+     * <p>容量判据留一成余量：{@code getByteTotal()} 是按当前库存估的，
+     * 通常偏大，直接和 {@code getAvailableStorage()} 比会把能跑的 CPU 判死。
+     */
+    private String precheckCpu(CraftingCPUCluster selected, ICraftingJob job) {
+        if (selected == null) {
+            return "no_cpu";
+        }
+        try {
+            long need = job == null ? 0L : job.getByteTotal();
+            long free = selected.getAvailableStorage();
+            // 正在做同一种东西时 AE2 会合并，此时不按剩余容量拦
+            if (need > 0 && free * 11L / 10L < need && selected.getFinalOutput() == null) {
+                return "cpu_too_small";
+            }
+        } catch (Throwable t) {
+            // 判定失败就交给 AE2 自己决定，不要因为自查反而挡住下单
+            AEMobile.info("[AEMobile] CPU 容量自查失败: " + t);
+        }
+        return null;
+    }
+
+    /**
+     * 把 AE2 的英文失败原因归成 App 能识别的错误码。
+     *
+     * <p>认不出的原样返回，保留原始信息便于排查。
+     */
+    private static String classifySubmitError(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "cpu_busy";
+        }
+        String text = raw.toLowerCase();
+        if (text.contains("not enough") || text.contains("too small") || text.contains("storage")) {
+            return "cpu_too_small";
+        }
+        if (text.contains("busy") || text.contains("already crafting")) {
+            return "cpu_busy";
+        }
+        if (text.contains("missing") || text.contains("not found") || text.contains("no such")) {
+            return "missing_material";
+        }
+        return raw;
+    }
+
     public Response<String> submitCraftJob(CraftRequest request) {
         TileEntity tileEntity = worldObj.getTileEntity(xCoord + directionAETile.offsetX, yCoord + directionAETile.offsetY, zCoord + directionAETile.offsetZ);
         if(tileEntity instanceof IGridProxyable) {
@@ -1113,8 +1163,29 @@ public class TileAEMonitor extends TileEntity {
                     i++;
                 }
                 ICraftingJob iCraftingJob = jobFuture.get();
+                // 提交前先自查一遍，给出 App 能识别的错误码。
+                // AE2 的 submitJob 失败时只回一句英文原文（甚至是空串），App 无法据此
+                // 判断是容量不足、CPU 忙还是缺料，玩家只能一台台手动试。
+                String precheck = precheckCpu(selected, iCraftingJob);
+                if (precheck != null) {
+                    return Response.ofError(precheck);
+                }
                 final CraftingCPUCluster finalSelected = selected;
-                FakePlayerGetCraftFailure errorRetriever = new FakePlayerGetCraftFailure((WorldServer) worldObj, FAKE_PROFILE);
+                // worldObj 不一定是 WorldServer：GTNH 有 90 多个维度，其中一部分由
+                // Galacticraft / PersonalSpace 等模组自行实现 WorldProvider，
+                // 这些维度里的 tile 强转成 WorldServer 会抛 ClassCastException，
+                // 表现为玩家看到一句 "Cannot invoke WorldServer.func_72860_G()" 的英文异常。
+                // 拿不到 WorldServer 时改用主世界的 —— 这个假玩家只用来接收 AE2 的失败提示文本，
+                // 挂在哪个世界不影响取文本。
+                WorldServer errorWorld = worldObj instanceof WorldServer
+                        ? (WorldServer) worldObj
+                        : MinecraftServer.getServer() != null
+                        ? MinecraftServer.getServer().worldServerForDimension(0)
+                        : null;
+                if (errorWorld == null) {
+                    return Response.ofError("server_world_unavailable");
+                }
+                FakePlayerGetCraftFailure errorRetriever = new FakePlayerGetCraftFailure(errorWorld, FAKE_PROFILE);
                 FutureTask<Response> r = new FutureTask<>(() -> {
                     ICraftingLink g = finalCg.submitJob(
                             iCraftingJob,
@@ -1125,7 +1196,7 @@ public class TileAEMonitor extends TileEntity {
                     if (g != null) {
                         return Response.ofSuccess("Successfully submitted craft job");
                     } else {
-                        return Response.ofError(errorRetriever.getErrorMessage());
+                        return Response.ofError(classifySubmitError(errorRetriever.getErrorMessage()));
                     }
                 });
                 tasks.add(r);
