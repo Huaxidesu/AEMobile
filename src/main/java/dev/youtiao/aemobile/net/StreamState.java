@@ -1,6 +1,8 @@
 package dev.youtiao.aemobile.net;
 
 import java.security.SecureRandom;
+
+import net.minecraft.nbt.NBTTagCompound;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -104,9 +106,30 @@ public final class StreamState {
      *
      * <p>增量帧里它们的行必须带 NBT：App 的 {@code itemKey()} 也是按
      * {@code name|meta|nbt} 建索引的，少一位就会新建一条错误的行，旧的永远不更新。
+     *
+     * <p>改名物品同理，见 {@link #isRenamed(String)}。
      */
     public static boolean needsNbt(String name) {
         return FLUID_DROP.equals(name) || ESSENTIA.equals(name);
+    }
+
+    /**
+     * 这条记录是不是「改名物品」——带非空的 {@code display.Name}。
+     *
+     * <p>GTNH 整合包常用改名的纸代表一整套机器，一次下单就能拿到整套。
+     * 这类物品的 name + meta 与原始物品完全相同，只有改名值不同；
+     * 若增量帧不带 NBT，App 侧所有改名物品会互相覆盖成一条。
+     *
+     * <p>只认 {@code display.Name}，其它 NBT（附魔、耐久）不参与 ——
+     * 否则几千把附魔剑会被拆成几千行。
+     */
+    public static boolean isRenamed(NBTTagCompound tag) {
+        if (tag == null || !tag.hasKey("display")) {
+            return false;
+        }
+        NBTTagCompound display = tag.getCompoundTag("display");
+        String name = display.getString("Name");
+        return name != null && !name.trim().isEmpty();
     }
 
     /**
