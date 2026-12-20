@@ -34,17 +34,18 @@ public final class FrameBuilder {
     /**
      * 改名判定的解析缓存。
      *
-     * <p>增量帧每次都要判断「这条物品是不是改名物品」，而 NBT 解析需要解 base64
-     * 再走一遍标签流，一万七千条物品每帧都解析会明显拖慢推送。这里按 base64 串缓存结论：
-     * 改名值是物品自身属性，同一串永远得到同一结论，缓存不会过期。
+     * <p>增量帧每次都要判断「这条物品是不是改名物品」并取改名值建键，而 NBT 解析
+     * 需要解 base64 再走一遍标签流，一万七千条物品每帧都解析会明显拖慢推送。这里按
+     * base64 串缓存改名值（未改名存空串）：改名值是物品自身属性，同一串永远得到同一结论，
+     * 缓存不会过期。
      *
      * <p>用有界 LRU：整合包里带 NBT 的物品通常只有几千种，超过上限就淘汰最旧的。
      */
     private static final int RENAME_CACHE_MAX = 8192;
-    private static final Map<String, Boolean> RENAME_CACHE =
-            new LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+    private static final Map<String, String> RENAME_CACHE =
+            new LinkedHashMap<String, String>(256, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
                     return size() > RENAME_CACHE_MAX;
                 }
             };
@@ -72,21 +73,30 @@ public final class FrameBuilder {
     }
 
     /**
-     * 这条物品是不是改名物品（带非空的 {@code display.Name}）。
+     * 读出物品的改名值（{@code display.Name} 去首尾空白）；未改名返回 null。
      *
      * <p>结果按 base64 串缓存，见 {@link #RENAME_CACHE}。
      */
-    private static boolean isRenamedItem(String nbtBase64) {
+    private static String renameOfItem(String nbtBase64) {
         if (nbtBase64 == null || nbtBase64.isEmpty()) {
-            return false;
+            return null;
         }
-        Boolean hit = RENAME_CACHE.get(nbtBase64);
+        String hit = RENAME_CACHE.get(nbtBase64);
         if (hit != null) {
-            return hit;
+            return hit.isEmpty() ? null : hit;
         }
-        boolean renamed = StreamState.isRenamed(readTag(nbtBase64));
-        RENAME_CACHE.put(nbtBase64, renamed);
+        String renamed = null;
+        NBTTagCompound tag = readTag(nbtBase64);
+        if (StreamState.isRenamed(tag)) {
+            renamed = tag.getCompoundTag("display").getString("Name").trim();
+        }
+        RENAME_CACHE.put(nbtBase64, renamed == null ? "" : renamed);
         return renamed;
+    }
+
+    /** 这条物品是不是改名物品（带非空的 {@code display.Name}）。 */
+    private static boolean isRenamedItem(String nbtBase64) {
+        return renameOfItem(nbtBase64) != null;
     }
 
     /** 错误帧 */
@@ -107,7 +117,7 @@ public final class FrameBuilder {
         Map<String, long[]> current = new LinkedHashMap<String, long[]>();
         for (TileAEMonitor.ItemStackResponse it : list) {
             // 流体滴要带 NBT 才算得出 key（多条流体共用 ae2fc:fluid_drop:0）
-            current.put(StreamState.key(it.getItem_name(), it.getMeta(), it.getNbt()),
+            current.put(StreamState.key(it.getItem_name(), it.getMeta(), it.getNbt(), renameOfItem(it.getNbt())),
                     new long[]{it.getCount(), it.isCraftable() ? 1 : 0});
         }
 
@@ -131,7 +141,7 @@ public final class FrameBuilder {
             List<Object[]> changed = new ArrayList<Object[]>();
             List<Object[]> added = new ArrayList<Object[]>();
             for (TileAEMonitor.ItemStackResponse it : list) {
-                String k = StreamState.key(it.getItem_name(), it.getMeta(), it.getNbt());
+                String k = StreamState.key(it.getItem_name(), it.getMeta(), it.getNbt(), renameOfItem(it.getNbt()));
                 long[] prev = st.items.get(k);
                 long craft = it.isCraftable() ? 1 : 0;
                 // 流体滴 / 源质 / 改名物品：同一个 name+meta 下有很多种，行里必须带 NBT。
@@ -198,7 +208,7 @@ public final class FrameBuilder {
             int i = 0;
             for (TileAEMonitor.CraftingCPUInfo c : list) {
                 d.add(new Object[]{c.getIdx(), c.getCpuName(), c.getStorage(), c.getParallelism(),
-                        c.getItem(), c.getMeta(), c.getRemainingCount()});
+                        c.getItem(), c.getMeta(), c.getRemainingCount(), c.getStartCount()});
                 if (c.getNbt() != null) nbt.put(String.valueOf(i), c.getNbt());
                 i++;
             }
@@ -209,7 +219,10 @@ public final class FrameBuilder {
             List<Object[]> changed = new ArrayList<Object[]>();
             for (TileAEMonitor.CraftingCPUInfo c : list) {
                 if (!cpuSignature(c).equals(st.cpus.get(c.getIdx()))) {
-                    changed.add(new Object[]{c.getIdx(), c.getRemainingCount(), c.getItem(), c.getMeta()});
+                    // v2 增量行：第 5 位为开始时总量，第 6 位为本行 NBT（可为 null）。
+                    // 旧 App 只读前 4 位，不受影响；新 App 据此更新进度并清除上一条任务的 NBT。
+                    changed.add(new Object[]{c.getIdx(), c.getRemainingCount(), c.getItem(), c.getMeta(),
+                            c.getStartCount(), c.getNbt()});
                 }
             }
             List<Integer> removed = new ArrayList<Integer>();
@@ -232,9 +245,13 @@ public final class FrameBuilder {
         return f;
     }
 
-    /** 用于判定的轻量签名（不含 cpuName/storage 这些不变字段） */
+    /** 用于判定的轻量签名（不含 cpuName/storage 这些不变字段；含进度与身份 NBT） */
     private static String cpuSignature(TileAEMonitor.CraftingCPUInfo c) {
-        return c.getRemainingCount() + "|" + c.getItem() + "|" + c.getMeta();
+        String nbt = c.getNbt();
+        boolean identity = nbt != null && !nbt.isEmpty()
+                && (StreamState.needsNbt(c.getItem()) || renameOfItem(nbt) != null);
+        return c.getRemainingCount() + "|" + c.getItem() + "|" + c.getMeta()
+                + "|" + c.getStartCount() + "|" + (identity ? nbt : "");
     }
 
     // ------------------------------------------------------------ tasks
@@ -252,7 +269,8 @@ public final class FrameBuilder {
         Map<String, long[]> current = new LinkedHashMap<String, long[]>();
         Map<String, TileAEMonitor.CraftTaskItem> byKey = new LinkedHashMap<String, TileAEMonitor.CraftTaskItem>();
         for (TileAEMonitor.CraftTaskItem t : list) {
-            String k = StreamState.key(t.getName(), t.getMeta());
+            // 键必须带 NBT：流体滴/源质按完整 NBT，改名物品按改名值，与 App 的 itemKeyOf 一致
+            String k = StreamState.key(t.getName(), t.getMeta(), t.getNbt(), renameOfItem(t.getNbt()));
             current.put(k, new long[]{t.getNumberSent(), t.getNumberRemainingToCraft()});
             byKey.put(k, t);
         }
@@ -281,14 +299,16 @@ public final class FrameBuilder {
                 long[] now = e.getValue();
                 if (prev == null || prev[0] != now[0] || prev[1] != now[1]) {
                     TileAEMonitor.CraftTaskItem t = byKey.get(e.getKey());
-                    changed.add(new Object[]{t.getName(), t.getMeta(), now[0], now[1]});
+                    // v2 增量行带第 5 位 NBT（可为 null），App 用它定位到正确的行
+                    changed.add(new Object[]{t.getName(), t.getMeta(), now[0], now[1], t.getNbt()});
                 }
             }
-            List<Object[]> removed = new ArrayList<Object[]>();
+            List<String> removed = new ArrayList<String>();
             for (String k : st.tasks.keySet()) {
                 if (!current.containsKey(k)) {
-                    int bar = k.lastIndexOf('|');
-                    removed.add(new Object[]{k.substring(0, bar), Integer.parseInt(k.substring(bar + 1))});
+                    // 直接发完整 key 字符串：流体滴/源质的 key 含 NBT，改名物品的 key 含改名值，
+                    // 拆出 name/meta 再拼回去会丢掉身份信息，导致 App 删不掉对应行。
+                    removed.add(k);
                 }
             }
             if (changed.isEmpty() && removed.isEmpty()) {

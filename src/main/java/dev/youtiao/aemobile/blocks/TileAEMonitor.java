@@ -307,6 +307,8 @@ public class TileAEMonitor extends TileEntity {
         private long storage;
         private long parallelism;
         private long remainingCount;
+        /** 本次合成开始时的总数量，用于计算任务进度 */
+        private long startCount;
 
         public String getCpuName() {
             return cpuName;
@@ -326,6 +328,10 @@ public class TileAEMonitor extends TileEntity {
 
         public long getRemainingCount() {
             return remainingCount;
+        }
+
+        public long getStartCount() {
+            return startCount;
         }
 
         public int getMeta() {
@@ -600,11 +606,14 @@ public class TileAEMonitor extends TileEntity {
                         craftingCPUInfo.setIdx(i[0]);
                         craftingCPUInfo.cpuName = e.getName();
                         IAEItemStack finalOutput = e.getFinalOutput();
-                        if (finalOutput != null && ((CraftingCPUCluster) e).getRemainingOperations() > 0) {
+                        // getRemainingOperations() 是每 tick 的运算预算，常为 0，不能用来判断是否有任务；
+                        // 以 AE2 自身的 isBusy() 为准，并读取开始/剩余数量供 App 计算真实进度。
+                        if (finalOutput != null && e.isBusy()) {
                             craftingCPUInfo.item = Item.itemRegistry.getNameForObject(finalOutput.getItem());
                             craftingCPUInfo.icon = getIcon(finalOutput.getItemStack());
                             craftingCPUInfo.meta = finalOutput.getItemDamage();
                             craftingCPUInfo.remainingCount = e.getRemainingItemCount();
+                            craftingCPUInfo.startCount = e.getStartItemCount();
                             craftingCPUInfo.displayname = finalOutput.getItemStack().getDisplayName();
                             craftingCPUInfo.nbt = writeNBTAsBase64(finalOutput.getItemStack().getTagCompound());
                         }

@@ -35,7 +35,7 @@ public final class StreamState {
     public Map<String, long[]> items = new HashMap<>();
     /** getCraftingCpuInfo：idx → "remaining|item|meta" */
     public Map<Integer, String> cpus = new HashMap<>();
-    /** getCraftingDetails：key = name|meta → [sent, remaining] */
+    /** getCraftingDetails：key = StreamState.key(...) → [sent, remaining] */
     public Map<String, long[]> tasks = new HashMap<>();
 
     private long touchedAt = System.currentTimeMillis();
@@ -137,10 +137,27 @@ public final class StreamState {
      * {@code ae2fc:fluid_drop:0}、所有要素共用 {@code thaumicenergistics:essentia:0}，
      * 不带 NBT 的话它们会在「当前状态」里互相覆盖，增量帧也会算错。
      * 其它物品（附魔装备、蜜蜂等）故意不带 NBT：否则几千个附魔剑会变成几千行。
+     *
+     * <p>改名物品在 {@code name|meta} 后追加 {@code |#改名值}，与 App 的
+     * {@code itemKeyOf} 一致；改名值需由调用方从 NBT 解析后经四参数重载传入
+     * （FrameBuilder 按 base64 缓存解析结果，避免每帧重复解压）。
      */
     public static String key(String name, int meta, String nbt) {
+        return key(name, meta, nbt, null);
+    }
+
+    /**
+     * 条目 key（带 NBT 与已解析的改名值）。
+     *
+     * @param nbt     物品 NBT 的 base64 文本，可为 null
+     * @param renamed {@code display.Name} 去首尾空白后的值；未改名为 null
+     */
+    public static String key(String name, int meta, String nbt, String renamed) {
         if (nbt != null && nbt.length() > 0 && needsNbt(name)) {
             return name + "|" + meta + "|" + nbt;
+        }
+        if (renamed != null && renamed.length() > 0) {
+            return name + "|" + meta + "|#" + renamed;
         }
         return key(name, meta);
     }
