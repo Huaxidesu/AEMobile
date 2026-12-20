@@ -11,6 +11,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -65,6 +66,8 @@ final class TcpConnection implements Runnable {
     private final AtomicInteger streamSeq = new AtomicInteger();
 
     private volatile boolean closed;
+    /** 客户端在 HELLO 声明 caps:["slimPayload"] 后，响应 DTO 才省略 displayname/icon；默认保持旧格式。 */
+    private volatile boolean slimPayload;
     /** 这条连接是游客：免绑定码、只能收聊天、不能发也不能调请求 */
     private volatile boolean guest;
     private volatile String token;
@@ -74,19 +77,22 @@ final class TcpConnection implements Runnable {
 
     /** 一条订阅 */
     static final class Sub {
+        final TcpConnection owner;
         final int id;
         final String op;
         final JsonNode params;
         /** 只有 items/cpus/details/tps 用；chat 是纯追加流，不需要增量状态 */
         final StreamState state;
         final long intervalMs;
+        /** 仅 chat 使用：下一次到期的时刻（其余流的周期由 StreamHub 按查询完成时刻驱动）。 */
         volatile long due;
         /** chat 专用：已经发到哪一条（服务端消息 seq） */
         volatile long cursor;
         /** chat 专用：是否要玩家加入/退出事件（旧版 App 不带这个参数） */
         volatile boolean events;
 
-        Sub(int id, String op, JsonNode params, StreamState state, long intervalMs) {
+        Sub(TcpConnection owner, int id, String op, JsonNode params, StreamState state, long intervalMs) {
+            this.owner = owner;
             this.id = id;
             this.op = op;
             this.params = params;
@@ -181,6 +187,9 @@ final class TcpConnection implements Runnable {
             close("version");
             return;
         }
+        // B3 能力协商：只有 HELLO 的 caps 数组显式声明 slimPayload 才启用精简响应 DTO；
+        // 未声明（旧 App）继续收到 displayname/icon，鉴权与版本校验不变。
+        slimPayload = ClientCaps.supportsSlimPayload(n);
         // nonce 每连接一个新值，AUTH 签名里带上它 → 抓到的 AUTH 帧换条连接就失效
         nonce = AuthTokens.newNonce();
         Map<String, Object> m = new LinkedHashMap<String, Object>();
@@ -331,13 +340,13 @@ final class TcpConnection implements Runnable {
                 public void fail(String message) {
                     sendRes(id, false, null, message, false);
                 }
-            });
+            }, slimPayload);
             return;
         }
 
         try {
             long t0 = System.nanoTime();
-            Map<String, Object> result = AeService.once(token, op, p);
+            Map<String, Object> result = AeService.once(token, op, p, slimPayload);
             Metrics.scan("req:" + op, (System.nanoTime() - t0) / 1000000L, Boolean.TRUE.equals(result.get("ok")));
             Object ok = result.get("ok");
             sendRes(id, Boolean.TRUE.equals(ok), result.get("b"), (String) result.get("m"), false);
@@ -391,7 +400,7 @@ final class TcpConnection implements Runnable {
             long since = Json.longOf(p, "since", 0L);
             if (Json.longOf(p, "boot", 0L) != ChatHub.boot()) since = 0L;
             int chatStreamId = streamSeq.incrementAndGet();
-            Sub chatSub = new Sub(chatStreamId, op, p, null, AeService.intervalOf(op));
+            Sub chatSub = new Sub(this, chatStreamId, op, p, null, AeService.intervalOf(op));
             chatSub.cursor = since;
             chatSub.events = Json.boolOf(p, "events", false);
             chatSub.due = 0L;
@@ -412,9 +421,14 @@ final class TcpConnection implements Runnable {
         if (resumeSid != null && !resumeSid.isEmpty()) server.detachSid(resumeSid, this);
         StreamState state = StreamState.acquire(resumeSid);
         int streamId = streamSeq.incrementAndGet();
-        Sub sub = new Sub(streamId, op, p, state, AeService.intervalOf(op));
-        sub.due = 0L; // 立刻发首帧
+        Sub sub = new Sub(this, streamId, op, p, state, AeService.intervalOf(op));
+        sub.due = 0L; // 立刻发首帧（由 StreamHub 在下一个调度 tick 安排共享查询）
         subs.put(streamId, sub);
+        // 非聊天流登记到共享调度中心：同一监控器+op+参数的查询只执行一次，
+        // 各连接仍使用各自独立的 StreamState 与 seq。
+        server.hub().register(AeService.streamKey(token, op, p), op,
+                new AeService.StreamQuery(token, op, p), sub.intervalMs, sub,
+                System.currentTimeMillis(), System.nanoTime());
 
         Map<String, Object> m = new LinkedHashMap<String, Object>();
         m.put("id", id);
@@ -422,24 +436,39 @@ final class TcpConnection implements Runnable {
         m.put("sid", state.sid);
         sendFrame(Protocol.T_SUB_OK, m);
     }
-
     /** 把指定 sid 的订阅从本连接移除（新连接接管断线续传时用） */
     void detachStream(String sid) {
         if (sid == null) return;
-        for (Sub sub : subs.values()) {
-            if (sub.state != null && sid.equals(sub.state.sid)) subs.remove(sub.id);
+        for (Sub sub : new ArrayList<Sub>(subs.values())) {
+            if (sub.state != null && sid.equals(sub.state.sid)) {
+                if (subs.remove(sub.id, sub)) unregisterFromHub(sub);
+            }
         }
+    }
+
+    /** 统一清理：退订、断开、同 sid 被接管都必须从共享调度中心移除，避免引用计数泄漏。 */
+    private void unregisterFromHub(Sub sub) {
+        if (sub == null) return;
+        if ("chat".equals(sub.op)) {
+            ChatHub.removeSubscriber();
+            return;
+        }
+        TcpServer srv = server;
+        if (srv != null && srv.hub() != null) srv.hub().unregister(sub);
     }
 
     private void onUnsubscribe(Protocol.Frame frame) {
         JsonNode root = Json.read(frame.payload);
         Sub sub = subs.remove(Json.intOf(root, "s", -1));
-        if (sub != null && "chat".equals(sub.op)) ChatHub.removeSubscriber();
+        if (sub != null) unregisterFromHub(sub);
     }
 
     // ------------------------------------------------------------ 推送
 
-    /** 由定时器调用：把到期的订阅推出去 */
+    /**
+     * 由定时器调用：只处理 500ms 粒度的聊天流。items/cpus/details/tps 由 StreamHub 驱动，
+     * 查询完成后在 {@link #deliverSnapshot} 中按本连接的独立 StreamState 构帧与入队。
+     */
     void pushDue() {
         if (closed || token == null || subs.isEmpty()) return;
         if (!guest && !AuthTokens.isRegistered(token)) {
@@ -448,44 +477,84 @@ final class TcpConnection implements Runnable {
         }
         long now = System.currentTimeMillis();
         for (Sub sub : subs.values()) {
+            if (!"chat".equals(sub.op)) continue;
             if (sub.due > now) continue;
             sub.due = now + sub.intervalMs;
 
             // 聊天：按游标取增量，没有新消息就**不发帧**（空闲零流量）
-            if ("chat".equals(sub.op)) {
-                ChatHub.Batch batch = ChatHub.drain(sub.cursor, 40, sub.events);
-                if (batch.frame == null) {
-                    // 可能只是跳过了被过滤的进出事件，游标也要前进
-                    sub.cursor = batch.next;
-                    continue;
-                }
+            ChatHub.Batch batch = ChatHub.drain(sub.cursor, 40, sub.events);
+            if (batch.frame == null) {
+                // 可能只是跳过了被过滤的进出事件，游标也要前进
                 sub.cursor = batch.next;
-                Map<String, Object> chatEnv = new LinkedHashMap<String, Object>();
-                chatEnv.put("s", sub.id);
-                chatEnv.put("f", batch.frame);
-                int chatBytes = sendFrame(Protocol.T_PUSH, chatEnv);
-                Metrics.frame("chat", "c", chatBytes);
                 continue;
             }
-
+            sub.cursor = batch.next;
+            Map<String, Object> chatEnv = new LinkedHashMap<String, Object>();
+            chatEnv.put("s", sub.id);
+            chatEnv.put("f", batch.frame);
             long t0 = System.nanoTime();
-            try {
-                Map<String, Object> frame = AeService.pushFrame(token, sub.op, sub.params, sub.state);
-                long ms = (System.nanoTime() - t0) / 1000000L;
-                Map<String, Object> env = new LinkedHashMap<String, Object>();
-                env.put("s", sub.id);
-                env.put("f", frame);
-                int bytes = sendFrame(Protocol.T_PUSH, env);
-                Object type = frame.get("t");
-                Metrics.scan(sub.op, ms, !"e".equals(type));
-                Metrics.frame(sub.op, String.valueOf(type), bytes);
-            } catch (Exception e) {
-                // 主线程超时（区块未加载、服务器失去响应）：跳过这一帧，下一轮再试
-                Metrics.scan(sub.op, (System.nanoTime() - t0) / 1000000L, false);
-                AEMobile.debug("[AEMobile] 推送失败 " + sub.op + ": " + e);
-            }
+            int chatBytes = sendFrame(Protocol.T_PUSH, chatEnv);
+            Metrics.serialize("chat", System.nanoTime() - t0);
+            Metrics.frame("chat", "c", chatBytes);
         }
     }
+
+    /**
+     * 共享快照就绪（或缓存命中）时由调度线程调用：用本连接独立的 StreamState 构帧、
+     * 递增本流 seq 并入队。同一订阅在任一时刻至多一个在途查询，结果按完成顺序交付。
+     *
+     * @param startedAtNs 该共享查询的提交时刻（缓存初始帧为本 tick 时刻）
+     */
+    void deliverSnapshot(Sub sub, StreamHub.Snapshot snap, boolean fromCache, long startedAtNs) {
+        if (snap == null || closed) return;
+        if (sub == null || subs.get(sub.id) != sub) return;
+        if (token == null) return;
+        if (!guest && !AuthTokens.isRegistered(token)) {
+            close("token-revoked");
+            return;
+        }
+        long totalNs = Math.max(0L, System.nanoTime() - startedAtNs);
+        if (!snap.ok && snap.error == null) {
+            // 与既有行为一致：查询抛异常时本次跳过不发帧，下一周期重试。
+            Metrics.scan(sub.op, totalNs / 1_000_000L, false);
+            AEMobile.debug("[AEMobile] 推送失败 " + sub.op);
+            return;
+        }
+        if (fromCache) Metrics.cacheHit(sub.op);
+        Map<String, Object> frame;
+        try {
+            frame = AeService.frameFromSnapshot(sub.op, snap, sub.state);
+        } catch (Throwable t) {
+            frame = FrameBuilder.error("Internal error");
+            AEMobile.debug("[AEMobile] 构帧失败 " + sub.op + ": " + t);
+        }
+        Map<String, Object> env = new LinkedHashMap<String, Object>();
+        env.put("s", sub.id);
+        env.put("f", frame);
+        long serStart = System.nanoTime();
+        int bytes = sendFrame(Protocol.T_PUSH, env);
+        Metrics.serialize(sub.op, System.nanoTime() - serStart);
+        Object type = frame.get("t");
+        boolean ok = !"e".equals(type);
+        long elapsedNs = Math.max(0L, System.nanoTime() - startedAtNs);
+        Metrics.scan(sub.op, elapsedNs / 1_000_000L, ok);
+        Metrics.frame(sub.op, String.valueOf(type), bytes);
+        if ("f".equals(type) || "d".equals(type)) Metrics.effective(sub.op, elapsedNs);
+    }
+
+    /** 统计用：按 op 累加本连接的活跃订阅数。 */
+    void addActiveCounts(Map<String, Integer> out) {
+        for (Sub sub : subs.values()) {
+            Integer old = out.get(sub.op);
+            out.put(sub.op, (old == null ? 0 : old.intValue()) + 1);
+        }
+    }
+
+    /** 供 TcpServer 调度监听器使用：把共享快照交付到本连接。 */
+    void deliverFromHub(Sub sub, StreamHub.Snapshot snap, boolean fromCache, long startedAtNs) {
+        deliverSnapshot(sub, snap, fromCache, startedAtNs);
+    }
+
 
     long idleMs() {
         return System.currentTimeMillis() - lastSeen;
@@ -544,6 +613,7 @@ final class TcpConnection implements Runnable {
     // ------------------------------------------------------------ 关闭
 
     void close(String reason) {
+        final ArrayList<Sub> toUnregister;
         synchronized (closeLock) {
             if (closed) return;
             closed = true;
@@ -554,9 +624,7 @@ final class TcpConnection implements Runnable {
                 socket.close();
             } catch (IOException ignored) {
             }
-            for (Sub sub : subs.values()) {
-                if ("chat".equals(sub.op)) ChatHub.removeSubscriber();
-            }
+            toUnregister = new ArrayList<Sub>(subs.values());
             subs.clear();
             if (guest) {
                 guest = false;
@@ -565,5 +633,9 @@ final class TcpConnection implements Runnable {
             server.remove(this);
             AEMobile.debug("[AEMobile] TCP 断开 " + ip + " (" + reason + ")");
         }
+        // 在 closeLock 之外回到共享调度中心注销：调度线程可能正持有 hub 锁并因 outbox 满
+        // 调到这里，若持 closeLock 等 hub 锁会与其它关闭线程形成锁环。closed 已置位，
+        // hub 侧交付前会再次检查连接是否仍持有该订阅。
+        for (Sub sub : toUnregister) unregisterFromHub(sub);
     }
 }

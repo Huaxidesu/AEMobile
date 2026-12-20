@@ -102,11 +102,54 @@ public class TileAEMonitor extends TileEntity {
      * 读取方是主线程的 {@code updateEntity}。原来用 {@code ArrayDeque}，多玩家并发时会丢任务
      * 或破坏队列结构 —— 丢失一个任务就意味着某个 TCP 线程的 {@code ft.get()} 永远等不到结果。
      */
-    private final java.util.Queue<FutureTask<?>> tasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.Queue<QueuedTask> tasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    /**
+     * 排队任务及其仪表标签：提交时记下时刻，主线程执行时统计排队等待与任务体耗时（B0）。
+     * 标签沿用指标口径：推送流用 items/cpus/details，一次性请求用 req:xxx，合成操作用 plan/start/cancel。
+     */
+    private static final class QueuedTask {
+        final FutureTask<?> task;
+        final String tag;
+        final long submittedAtNs;
+
+        QueuedTask(FutureTask<?> task, String tag, long submittedAtNs) {
+            this.task = task;
+            this.tag = tag;
+            this.submittedAtNs = submittedAtNs;
+        }
+    }
+
+    private void enqueue(FutureTask<?> task, String tag) {
+        tasks.add(new QueuedTask(task, tag == null ? "unknown" : tag, System.nanoTime()));
+    }
+
     /** 每 tick 给这些任务的时间预算（纳秒）；超出预算时把剩余任务留到下个 tick，避免单次拖慢整个 tick */
     private static final long TICK_BUDGET_NS = 8_000_000L;
     /** 单个任务超过这个耗时就在日志中记录，便于定位是哪个任务拖慢 tick */
     private static final long SLOW_TASK_MS = 50L;
+    /** B4：零 CPU 诊断每个监控器独立限频：状态指纹变化且距上次输出至少 5 分钟才写一次。 */
+    private static final long CPU_DIAGNOSIS_MIN_INTERVAL_MS = 5 * 60_000L;
+    private final dev.youtiao.aemobile.net.CpuDiagnosisGate cpuDiagnosisGate =
+            new dev.youtiao.aemobile.net.CpuDiagnosisGate(CPU_DIAGNOSIS_MIN_INTERVAL_MS);
+    /** B4：反射字段只解析一次，避免每次空 CPU 诊断都 getDeclaredField。 */
+    private static final java.lang.reflect.Field CPU_CLUSTERS_FIELD = resolveCpuClustersField();
+
+    private static java.lang.reflect.Field resolveCpuClustersField() {
+        try {
+            java.lang.reflect.Field f = CraftingGridCache.class.getDeclaredField("craftingCPUClusters");
+            f.setAccessible(true);
+            return f;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 从已编码一次的 NBT 文本生成图标文件名，避免 getIcon(ItemStack) 再次压缩 NBT。 */
+    static String iconFor(String itemName, int meta, String nbtBase64) {
+        String name = itemName + "_" + meta + "_tag_" + nbtBase64;
+        return String.format("icons/%s.png", name.replace("/", "_").replace(":", "_"));
+    }
+
     String getIcon(ItemStack stack) {
         String name = Item.itemRegistry.getNameForObject(stack.getItem()) + "_" + stack.getItemDamage() +  "_tag_" + TileAEMonitor.writeNBTAsBase64(stack.getTagCompound());
         return String.format("icons/%s.png", name.replace("/","_").replace(":","_"));
@@ -575,27 +618,36 @@ public class TileAEMonitor extends TileEntity {
         // 全部执行完会把这一 tick 拖长到几百毫秒（玩家看到卡顿/掉 TPS）。剩下的下个 tick 继续。
         long deadline = System.nanoTime() + TICK_BUDGET_NS;
         while (true) {
-            FutureTask<?> task = tasks.poll();
-            if (task == null) break;
-            runTask(task, System.nanoTime());
+            QueuedTask entry = tasks.poll();
+            if (entry == null) break;
+            runTask(entry, System.nanoTime());
             if (System.nanoTime() > deadline) break; // 至少跑一个，之后按预算收手
         }
     }
 
-    private void runTask(FutureTask<?> task, long t0) {
+    private void runTask(QueuedTask entry, long t0) {
+        long waitNs = Math.max(0L, t0 - entry.submittedAtNs);
         try {
-            task.run();
+            entry.task.run();
         } catch (Throwable t) {
             AEMobile.error("[AEMobile] 主线程任务异常: " + t, t);
         }
-        long ms = (System.nanoTime() - t0) / 1_000_000L;
+        long execNs = Math.max(0L, System.nanoTime() - t0);
+        dev.youtiao.aemobile.net.Metrics.taskWaitNs(entry.tag, waitNs);
+        dev.youtiao.aemobile.net.Metrics.taskExecNs(entry.tag, execNs);
+        long ms = execNs / 1_000_000L;
         if (ms >= SLOW_TASK_MS) {
-            AEMobile.info("[AEMobile] 主线程任务耗时 " + ms + "ms（队列剩余 " + tasks.size() + "）");
+            AEMobile.info("[AEMobile] 主线程任务耗时 " + ms + "ms（" + entry.tag + "，队列剩余 " + tasks.size() + "）");
         }
     }
 
-
+    /** 一次性请求的兼容入口：保留诊断，但诊断本身由门限限频。 */
     public Response<List<CraftingCPUInfo>> getCraftingCPUInfo() throws ExecutionException, InterruptedException {
+        return getCraftingCPUInfo(true, true, "req:cpusOnce");
+    }
+
+    public Response<List<CraftingCPUInfo>> getCraftingCPUInfo(boolean diagnose, boolean withLegacy, String tag)
+            throws ExecutionException, InterruptedException {
         FutureTask<Response> ft = new FutureTask<>(() -> {
             TileEntity tileEntity = worldObj.getTileEntity(xCoord + directionAETile.offsetX, yCoord + directionAETile.offsetY, zCoord + directionAETile.offsetZ);
             if (tileEntity instanceof IGridProxyable) {
@@ -610,19 +662,25 @@ public class TileAEMonitor extends TileEntity {
                         // 以 AE2 自身的 isBusy() 为准，并读取开始/剩余数量供 App 计算真实进度。
                         if (finalOutput != null && e.isBusy()) {
                             craftingCPUInfo.item = Item.itemRegistry.getNameForObject(finalOutput.getItem());
-                            craftingCPUInfo.icon = getIcon(finalOutput.getItemStack());
                             craftingCPUInfo.meta = finalOutput.getItemDamage();
                             craftingCPUInfo.remainingCount = e.getRemainingItemCount();
                             craftingCPUInfo.startCount = e.getStartItemCount();
-                            craftingCPUInfo.displayname = finalOutput.getItemStack().getDisplayName();
-                            craftingCPUInfo.nbt = writeNBTAsBase64(finalOutput.getItemStack().getTagCompound());
+                            // NBT 只序列化一次：精简负载与推送帧不读 displayname/icon，旧客户端用同一份 NBT 文本生成图标名。
+                            ItemStack stack = finalOutput.getItemStack();
+                            String nbt = writeNBTAsBase64(stack.getTagCompound());
+                            craftingCPUInfo.nbt = nbt;
+                            if (withLegacy) {
+                                craftingCPUInfo.icon = iconFor(craftingCPUInfo.item, craftingCPUInfo.meta, nbt);
+                                craftingCPUInfo.displayname = stack.getDisplayName();
+                            }
                         }
                         craftingCPUInfo.parallelism = e.getCoProcessors();
                         craftingCPUInfo.storage = e.getAvailableStorage();
                         i[0]++;
                         return craftingCPUInfo;
                     }).collect(Collectors.toList());
-                    if (list.isEmpty()) logCpuDiagnosis(((IGridProxyable) tileEntity).getProxy());
+                    // 推送流不触发诊断；只有显式 cpusOnce 才进入门限判断（B4）。
+                    if (list.isEmpty() && diagnose) logCpuDiagnosis(((IGridProxyable) tileEntity).getProxy());
                     return Response.ofSuccess(list);
                 } catch (GridAccessException e) {
                     return Response.ofError(e.getMessage());
@@ -631,7 +689,7 @@ public class TileAEMonitor extends TileEntity {
                 return Response.ofError("No ME interface connected to this block. Cannot attach to AE grid.");
             }
         });
-        tasks.add(ft);
+        enqueue(ft, tag);
         return ft.get();
     }
 
@@ -647,18 +705,22 @@ public class TileAEMonitor extends TileEntity {
             int nodes = proxy.getGrid().getNodes().size();
             boolean powered = proxy.getEnergy().isNetworkPowered();
             int total = 0, active = 0, destroyed = 0;
-            java.lang.reflect.Field f = CraftingGridCache.class.getDeclaredField("craftingCPUClusters");
-            f.setAccessible(true);
-            Object raw = f.get(proxy.getCrafting());
-            if (raw instanceof Collection) {
-                for (Object o : (Collection<?>) raw) {
-                    if (!(o instanceof CraftingCPUCluster)) continue;
-                    CraftingCPUCluster c = (CraftingCPUCluster) o;
-                    total++;
-                    if (c.isActive()) active++;
-                    if (c.isDestroyed()) destroyed++;
+            if (CPU_CLUSTERS_FIELD != null) {
+                Object raw = CPU_CLUSTERS_FIELD.get(proxy.getCrafting());
+                if (raw instanceof Collection) {
+                    for (Object o : (Collection<?>) raw) {
+                        if (!(o instanceof CraftingCPUCluster)) continue;
+                        CraftingCPUCluster c = (CraftingCPUCluster) o;
+                        total++;
+                        if (c.isActive()) active++;
+                        if (c.isDestroyed()) destroyed++;
+                    }
                 }
             }
+            // 状态指纹只含便宜字段：节点数、供电、CPU 簇数量/激活/销毁。
+            // 未变化不写；变化也至少间隔 5 分钟才写一次（B4）。机器类型统计只在真正输出时计算。
+            String fingerprint = nodes + "|" + powered + "|" + total + "|" + active + "|" + destroyed;
+            if (!cpuDiagnosisGate.shouldLog(fingerprint, System.currentTimeMillis())) return;
             AEMobile.info("[AEMobile] cpusOnce 返回 0 台 → 网格节点 " + nodes + "，网络有电=" + powered
                     + "，本网络 CPU 簇 " + total + " 个（激活 " + active + "，已销毁 " + destroyed + "）"
                     + "，各类机器数：" + machineCounts(proxy.getGrid()));
@@ -838,9 +900,11 @@ public class TileAEMonitor extends TileEntity {
                     craftTaskItem.name = Item.itemRegistry.getNameForObject(iaeItemStack.getItem());
                     craftTaskItem.meta = iaeItemStack.getItemDamage();
                     craftTaskItem.numberRemainingToCraft = iaeItemStack.getCountRequestable();
-                    craftTaskItem.nbt = writeNBTAsBase64(iaeItemStack.getItemStack().getTagCompound());
-                    craftTaskItem.icon = getIcon(iaeItemStack.getItemStack());
-                    craftTaskItem.displayname = iaeItemStack.getItemStack().getDisplayName();
+                    ItemStack itemStack = iaeItemStack.getItemStack();
+                    String nbt = writeNBTAsBase64(itemStack.getTagCompound());
+                    craftTaskItem.nbt = nbt;
+                    craftTaskItem.icon = iconFor(craftTaskItem.name, craftTaskItem.meta, nbt);
+                    craftTaskItem.displayname = itemStack.getDisplayName();
                     IAEItemStack missing = iaeItemStack.copy();
                     IAEItemStack toExtract = items.extractItems(iaeItemStack, Actionable.SIMULATE, source);
                     if (toExtract == null) {
@@ -915,7 +979,7 @@ public class TileAEMonitor extends TileEntity {
                 throw new RuntimeException(e);
             }
         });
-        tasks.add(ft);
+        enqueue(ft, "plan");
         return ft.get();
     }
 
@@ -960,7 +1024,7 @@ public class TileAEMonitor extends TileEntity {
             boolean more = job.simulateFor(nodes);
             return new PlanShard(!more, resolvedTaskCount(job));
         });
-        tasks.add(ft);
+        enqueue(ft, "plan");
         return ft.get();
     }
 
@@ -976,6 +1040,10 @@ public class TileAEMonitor extends TileEntity {
     }
 
     public Response<Collection<CraftTaskItem>> getCraftingStatus(int cpuIndex) {
+        return getCraftingStatus(cpuIndex, true, "req:detailsOnce");
+    }
+
+    public Response<Collection<CraftTaskItem>> getCraftingStatus(int cpuIndex, boolean withLegacy, String metricsTag) {
         TileEntity tileEntity = worldObj.getTileEntity(xCoord + directionAETile.offsetX, yCoord + directionAETile.offsetY, zCoord + directionAETile.offsetZ);
         if(tileEntity instanceof IGridProxyable) {
             try {
@@ -1003,7 +1071,7 @@ public class TileAEMonitor extends TileEntity {
                     cluster.getListOfItem(storage, CraftingItemList.STORAGE);
                     return true;
                 });
-                tasks.add(ft);
+                enqueue(ft, metricsTag);
                 if (!ft.get()) {
                     return Response.ofSuccess(ImmutableList.of());
                 }
@@ -1011,28 +1079,38 @@ public class TileAEMonitor extends TileEntity {
                     CraftTaskItem craftTaskItem = new CraftTaskItem();
                     craftTaskItem.name = Item.itemRegistry.getNameForObject(iaeItemStack.getItem());
                     craftTaskItem.meta = iaeItemStack.getItemDamage();
-                    craftTaskItem.nbt = writeNBTAsBase64(iaeItemStack.getItemStack().getTagCompound());
+                    ItemStack stack = iaeItemStack.getItemStack();
+                    NBTTagCompound tagCompound = stack.getTagCompound();
+                    String nbt = writeNBTAsBase64(tagCompound);
+                    craftTaskItem.nbt = nbt;
                     craftTaskItem.isCrafting = false;
                     craftTaskItem.numberRemainingToCraft = iaeItemStack.getStackSize();
-                    craftTaskItem.icon = getIcon(iaeItemStack.getItemStack());
-                    craftTaskItem.displayname = iaeItemStack.getItemStack().getDisplayName();
-                    items.put(Pair.of(craftTaskItem.name, Pair.of(iaeItemStack.getItemStack().getTagCompound(), craftTaskItem.meta)), craftTaskItem);
+                    if (withLegacy) {
+                        craftTaskItem.icon = iconFor(craftTaskItem.name, craftTaskItem.meta, nbt);
+                        craftTaskItem.displayname = stack.getDisplayName();
+                    }
+                    items.put(Pair.of(craftTaskItem.name, Pair.of(tagCompound, craftTaskItem.meta)), craftTaskItem);
                 }
                 for (IAEItemStack iaeItemStack : active) {
                     CraftTaskItem craftTaskItem;
                     String n = Item.itemRegistry.getNameForObject(iaeItemStack.getItem());
                     int d = iaeItemStack.getItemDamage();
-                    Pair<String, Pair<NBTTagCompound, Integer>> key = Pair.of(n, Pair.of(iaeItemStack.getItemStack().getTagCompound(), iaeItemStack.getItemDamage()));
+                    ItemStack stack = iaeItemStack.getItemStack();
+                    NBTTagCompound tagCompound = stack.getTagCompound();
+                    Pair<String, Pair<NBTTagCompound, Integer>> key = Pair.of(n, Pair.of(tagCompound, d));
                     if(items.containsKey(key)) {
                         craftTaskItem = items.get(key);
                     } else {
                         craftTaskItem = new CraftTaskItem();
                         craftTaskItem.name = n;
                         craftTaskItem.meta = d;
-                        craftTaskItem.icon = getIcon(iaeItemStack.getItemStack());
-                        craftTaskItem.displayname = iaeItemStack.getItemStack().getDisplayName();
-                        craftTaskItem.nbt = writeNBTAsBase64(iaeItemStack.getItemStack().getTagCompound());
-                        items.put(Pair.of(craftTaskItem.name, Pair.of(iaeItemStack.getItemStack().getTagCompound(), craftTaskItem.meta)), craftTaskItem);
+                        String nbt = writeNBTAsBase64(tagCompound);
+                        craftTaskItem.nbt = nbt;
+                        if (withLegacy) {
+                            craftTaskItem.icon = iconFor(n, d, nbt);
+                            craftTaskItem.displayname = stack.getDisplayName();
+                        }
+                        items.put(key, craftTaskItem);
                     }
                     craftTaskItem.isCrafting = true;
                     craftTaskItem.numberSent += iaeItemStack.getStackSize();
@@ -1041,17 +1119,22 @@ public class TileAEMonitor extends TileEntity {
                     CraftTaskItem craftTaskItem;
                     String n = Item.itemRegistry.getNameForObject(iaeItemStack.getItem());
                     int d = iaeItemStack.getItemDamage();
-                    Pair<String, Pair<NBTTagCompound, Integer>> key = Pair.of(n, Pair.of(iaeItemStack.getItemStack().getTagCompound(), iaeItemStack.getItemDamage()));
+                    ItemStack stack = iaeItemStack.getItemStack();
+                    NBTTagCompound tagCompound = stack.getTagCompound();
+                    Pair<String, Pair<NBTTagCompound, Integer>> key = Pair.of(n, Pair.of(tagCompound, d));
                     if(items.containsKey(key)) {
                         craftTaskItem = items.get(key);
                     } else {
                         craftTaskItem = new CraftTaskItem();
                         craftTaskItem.name = n;
                         craftTaskItem.meta = d;
-                        craftTaskItem.icon = getIcon(iaeItemStack.getItemStack());
-                        craftTaskItem.displayname = iaeItemStack.getItemStack().getDisplayName();
-                        craftTaskItem.nbt = writeNBTAsBase64(iaeItemStack.getItemStack().getTagCompound());
-                        items.put(Pair.of(craftTaskItem.name, Pair.of(iaeItemStack.getItemStack().getTagCompound(), craftTaskItem.meta)), craftTaskItem);
+                        String nbt = writeNBTAsBase64(tagCompound);
+                        craftTaskItem.nbt = nbt;
+                        if (withLegacy) {
+                            craftTaskItem.icon = iconFor(n, d, nbt);
+                            craftTaskItem.displayname = stack.getDisplayName();
+                        }
+                        items.put(key, craftTaskItem);
                     }
                     craftTaskItem.numberPresent += iaeItemStack.getStackSize();
                 }
@@ -1070,7 +1153,6 @@ public class TileAEMonitor extends TileEntity {
             return Response.ofError("No ME interface connected to this block. Cannot attach to AE grid.");
         }
     }
-
     /**
      * 提交前的 CPU 自查，返回错误码；没问题返回 null。
      *
@@ -1145,7 +1227,7 @@ public class TileAEMonitor extends TileEntity {
                 });
                 Future<ICraftingJob> jobFuture;
                 if (liteMode) {
-                    tasks.add(liteTask);
+                    enqueue(liteTask, "start");
                     jobFuture = liteTask;
                 } else if (finalCg instanceof CraftingGridCache) {
                     jobFuture = ((CraftingGridCache) finalCg).beginCraftingJob(
@@ -1208,7 +1290,7 @@ public class TileAEMonitor extends TileEntity {
                         return Response.ofError(classifySubmitError(errorRetriever.getErrorMessage()));
                     }
                 });
-                tasks.add(r);
+                enqueue(r, "start");
                 return r.get();
             } catch (GridAccessException e) {
                 return Response.ofError("An exception throwed when accessing AE grid, please try again later.");
@@ -1220,6 +1302,10 @@ public class TileAEMonitor extends TileEntity {
         }
     }
     public Response<List<ItemStackResponse>> getAllStoredItems(boolean canCraftOnly) {
+        return getAllStoredItems(canCraftOnly, true, "req:itemsOnce");
+    }
+
+    public Response<List<ItemStackResponse>> getAllStoredItems(boolean canCraftOnly, boolean withLegacy, String metricsTag) {
         TileEntity tileEntity = worldObj.getTileEntity(xCoord + directionAETile.offsetX, yCoord + directionAETile.offsetY, zCoord + directionAETile.offsetZ);
         if(tileEntity instanceof IGridProxyable) {
             try {
@@ -1271,7 +1357,7 @@ public class TileAEMonitor extends TileEntity {
                     both.add(essentia);
                     return both;
                 });
-                tasks.add(ft);
+                enqueue(ft, metricsTag);
                 List<Object> both = ft.get();
                 @SuppressWarnings("unchecked")
                 List<IAEItemStack> snapshot = (List<IAEItemStack>) both.get(0);
@@ -1287,11 +1373,16 @@ public class TileAEMonitor extends TileEntity {
                     ItemStackResponse itemStackResponse = new ItemStackResponse();
                     itemStackResponse.item_name = Item.itemRegistry.getNameForObject(iaeItemStack.getItem());
                     itemStackResponse.meta = iaeItemStack.getItemDamage();
-                    itemStackResponse.nbt = writeNBTAsBase64(iaeItemStack.getItemStack().getTagCompound());
+                    // 每个条目只取一次 ItemStack、只编码一次 NBT；旧客户端图标名复用同一份 base64。
+                    ItemStack stack = iaeItemStack.getItemStack();
+                    String nbt = writeNBTAsBase64(stack.getTagCompound());
+                    itemStackResponse.nbt = nbt;
                     itemStackResponse.count = iaeItemStack.getStackSize();
                     itemStackResponse.craftable = iaeItemStack.isCraftable();
-                    itemStackResponse.icon = getIcon(iaeItemStack.getItemStack());
-                    itemStackResponse.displayname = iaeItemStack.getItemStack().getDisplayName();
+                    if (withLegacy) {
+                        itemStackResponse.icon = iconFor(itemStackResponse.item_name, itemStackResponse.meta, nbt);
+                        itemStackResponse.displayname = stack.getDisplayName();
+                    }
                     list.add(itemStackResponse);
                 }
                 // 流体按 ae2fc:fluid_drop 的既有约定发（App 的 resolveItem 认这个 name + NBT 里的 Fluid），
@@ -1314,8 +1405,10 @@ public class TileAEMonitor extends TileEntity {
                     r.count = fluid.getStackSize();
                     r.craftable = fluid.isCraftable();
                     r.nbt = writeNBTAsBase64(tag);
-                    r.displayname = tag.getString("Name");
-                    r.icon = "";
+                    if (withLegacy) {
+                        r.displayname = tag.getString("Name");
+                        r.icon = "";
+                    }
                     list.add(r);
                 }
                 // 源质：name 统一 thaumicenergistics:essentia，NBT 里带 Aspect（要素 tag）和 Name
@@ -1339,8 +1432,10 @@ public class TileAEMonitor extends TileEntity {
                     // 现在按网络里是否有输出这个要素的样板（TE 的蒸馏样板）来标
                     r.craftable = e.length > 4 && "1".equals(e[4]);
                     r.nbt = writeNBTAsBase64(tag);
-                    r.displayname = e[1];
-                    r.icon = "";
+                    if (withLegacy) {
+                        r.displayname = e[1];
+                        r.icon = "";
+                    }
                     list.add(r);
                 }
                 return Response.ofSuccess(list);
@@ -1371,7 +1466,7 @@ public class TileAEMonitor extends TileEntity {
             }
             return null;
         });
-        tasks.add(voidFutureTask);
+        enqueue(voidFutureTask, "cancel");
         voidFutureTask.get();
     }
 }

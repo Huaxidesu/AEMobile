@@ -12,7 +12,9 @@ import net.minecraft.world.World;
 import net.minecraftforge.common.DimensionManager;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -150,6 +152,15 @@ public final class AeService {
      * id 和 more 由 {@link TcpConnection} 补。
      */
     static Map<String, Object> once(String token, String op, JsonNode p) throws Exception {
+        return once(token, op, p, false);
+    }
+
+    /**
+     * 一次性请求。{@code slim=true} 表示该连接在 HELLO 声明了 {@code caps:["slimPayload"]}：
+     * 响应 DTO 省略 App 不读取的 {@code displayname}/{@code icon}；未声明的连接保持旧格式。
+     * 身份 NBT、数量、进度等字段不变。
+     */
+    static Map<String, Object> once(String token, String op, JsonNode p, boolean slim) throws Exception {
         if ("networks".equals(op)) {
             Set<TileAEMonitor.PosTuple> set = TileAEMonitor.tilesInTheWorld.get(token);
             List<TileAEMonitor.PosTuple> list = set == null
@@ -248,17 +259,24 @@ public final class AeService {
 
         if ("itemsOnce".equals(op)) {
             TileAEMonitor.Response<List<TileAEMonitor.ItemStackResponse>> r =
-                    tile.getAllStoredItems(Json.boolOf(p, "craftableOnly", true));
-            return r.isSucceed() ? ok(r.getBody()) : fail(r.getMessage());
+                    tile.getAllStoredItems(Json.boolOf(p, "craftableOnly", true), !slim, "req:itemsOnce");
+            if (!r.isSucceed()) return fail(r.getMessage());
+            Object body = slim ? slimItems(r.getBody()) : r.getBody();
+            return ok(body);
         }
         if ("cpusOnce".equals(op)) {
-            TileAEMonitor.Response<List<TileAEMonitor.CraftingCPUInfo>> r = tile.getCraftingCPUInfo();
-            return r.isSucceed() ? ok(r.getBody()) : fail(r.getMessage());
+            TileAEMonitor.Response<List<TileAEMonitor.CraftingCPUInfo>> r =
+                    tile.getCraftingCPUInfo(true, !slim, "req:cpusOnce");
+            if (!r.isSucceed()) return fail(r.getMessage());
+            Object body = slim ? slimCpus(r.getBody()) : r.getBody();
+            return ok(body);
         }
         if ("detailsOnce".equals(op)) {
             TileAEMonitor.Response<Collection<TileAEMonitor.CraftTaskItem>> r =
-                    tile.getCraftingStatus(Json.intOf(p, "cpuid", -1));
-            return r.isSucceed() ? ok(r.getBody()) : fail(r.getMessage());
+                    tile.getCraftingStatus(Json.intOf(p, "cpuid", -1), !slim, "req:detailsOnce");
+            if (!r.isSucceed()) return fail(r.getMessage());
+            Object body = slim ? slimTasks(r.getBody()) : r.getBody();
+            return ok(body);
         }
         if ("cancel".equals(op)) {
             tile.cancelTask(Json.intOf(p, "cpuid", -1));
@@ -280,33 +298,198 @@ public final class AeService {
 
     // ---------------------------------------------------------- 推送帧
 
+    private static Map<String, Object> slimPlan(TileAEMonitor.CraftPlan plan) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("bytesUsed", plan.getBytesUsed());
+        out.put("plan", slimTasks(plan.getPlan()));
+        return out;
+    }
+
+    // ---------------------------------------------------------- 共享查询与快照
+
+    /** 流查询的不可变身份：token、op 与解析后只读的参数树；可安全交给执行器线程。 */
+    static final class StreamQuery {
+        final String token;
+        final String op;
+        final JsonNode params;
+
+        StreamQuery(String token, String op, JsonNode params) {
+            this.token = token;
+            this.op = op;
+            this.params = params;
+        }
+    }
+
     /**
-     * 构造一条推送帧（全量 / 增量 / 心跳）。
-     *
-     * <p><b>必须在网络线程调，不能在主线程调</b>：{@code TileAEMonitor} 的这些查询内部会
-     * 往它自己的 {@code tasks} 队列放入一个 FutureTask，然后 {@code ft.get()} 等
-     * {@code updateEntity()}（主线程 tick）执行 —— 在主线程调用等于自己等待自己，直接死锁
-     * （2026-10-28 在实际服务器上把整个服务阻塞过，看门狗 90s 终止服务进程）。
+     * 共享键：监控器身份（token + 坐标）+ op + 影响结果的参数。
+     * items 区分 craftableOnly；details 区分 cpuid；tps 是全局数据，只按 dims 集合区分（排序归一）。
      */
-    static Map<String, Object> pushFrame(String token, String op, JsonNode p, StreamState st) throws Exception {
+    static String streamKey(String token, String op, JsonNode p) {
+        StringBuilder sb = new StringBuilder(96);
+        sb.append(token == null ? "" : token).append('|').append(op).append('|');
+        if ("tps".equals(op)) {
+            int[] dims = dimsOf(p);
+            if (dims != null) {
+                int[] sorted = Arrays.copyOf(dims, dims.length);
+                Arrays.sort(sorted);
+                sb.append("dims=");
+                for (int d : sorted) sb.append(d).append(',');
+            } else {
+                sb.append("dims=all");
+            }
+        } else {
+            sb.append(Json.intOf(p, "dimid", 0)).append(',')
+                    .append(Json.intOf(p, "x", 0)).append(',')
+                    .append(Json.intOf(p, "y", 0)).append(',')
+                    .append(Json.intOf(p, "z", 0)).append('|');
+            if ("items".equals(op)) {
+                sb.append(Json.boolOf(p, "craftableOnly", true));
+            } else if ("details".equals(op)) {
+                sb.append(Json.intOf(p, "cpuid", -1));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static StreamHub.Snapshot snapshotSuccess(Object body) {
+        return StreamHub.Snapshot.success(body, System.currentTimeMillis(), System.nanoTime());
+    }
+
+    private static StreamHub.Snapshot snapshotError(String message) {
+        return StreamHub.Snapshot.error(message, System.currentTimeMillis(), System.nanoTime());
+    }
+
+    private static StreamHub.Snapshot snapshotFailure() {
+        return StreamHub.Snapshot.failure(System.currentTimeMillis(), System.nanoTime());
+    }
+
+    /**
+     * 在独立执行器线程执行唯一的 AE2 查询并生成只读 DTO 快照。
+     * 所有 TileAEMonitor 调用仍通过其任务队列回到服务器主线程；这里只阻塞执行器线程，
+     * 不阻塞 TcpServer 的调度线程。
+     */
+    static StreamHub.Snapshot loadSnapshot(StreamQuery q) {
         // TPS 是全局数据：不依赖监控器坐标，也不访问 AE2 —— 必须放在 tile() 前面，
         // 否则玩家离线/维度未加载时监控页会跟着一起「不可用」。
+        if ("tps".equals(q.op)) {
+            try {
+                Map<String, Object> body = tpsBody(q.params, false);
+                if (body == null) return snapshotError("TPS 尚未开始采集，请等一两秒再试");
+                return snapshotSuccess(body);
+            } catch (Throwable t) {
+                return snapshotError("Internal error");
+            }
+        }
+        boolean items = "items".equals(q.op);
+        try {
+            TileAEMonitor tile = tile(q.token, q.params);
+            if (tile == null) return snapshotError(noTileMessage(q.params));
+            if (items) {
+                TileAEMonitor.Response<List<TileAEMonitor.ItemStackResponse>> r =
+                        tile.getAllStoredItems(Json.boolOf(q.params, "craftableOnly", true), false, "items");
+                if (!r.isSucceed()) return snapshotError(r.getMessage());
+                List<TileAEMonitor.ItemStackResponse> body = r.getBody();
+                return snapshotSuccess(body == null ? Collections.<TileAEMonitor.ItemStackResponse>emptyList()
+                        : Collections.unmodifiableList(new ArrayList<TileAEMonitor.ItemStackResponse>(body)));
+            }
+            if ("cpus".equals(q.op)) {
+                // 推送流永远不触发零 CPU 诊断（B4）；只有显式 cpusOnce 才诊断。
+                TileAEMonitor.Response<List<TileAEMonitor.CraftingCPUInfo>> r =
+                        tile.getCraftingCPUInfo(false, false, "cpus");
+                if (!r.isSucceed()) return snapshotError(r.getMessage());
+                List<TileAEMonitor.CraftingCPUInfo> body = r.getBody();
+                return snapshotSuccess(body == null ? Collections.<TileAEMonitor.CraftingCPUInfo>emptyList()
+                        : Collections.unmodifiableList(new ArrayList<TileAEMonitor.CraftingCPUInfo>(body)));
+            }
+            if ("details".equals(q.op)) {
+                TileAEMonitor.Response<Collection<TileAEMonitor.CraftTaskItem>> r =
+                        tile.getCraftingStatus(Json.intOf(q.params, "cpuid", -1), false, "details");
+                if (!r.isSucceed()) return snapshotError(r.getMessage());
+                Collection<TileAEMonitor.CraftTaskItem> body = r.getBody();
+                return snapshotSuccess(body == null ? Collections.<TileAEMonitor.CraftTaskItem>emptyList()
+                        : Collections.unmodifiableList(new ArrayList<TileAEMonitor.CraftTaskItem>(body)));
+            }
+            return snapshotError("UNKNOWN_STREAM:" + q.op);
+        } catch (Throwable t) {
+            // 既有行为：items 查询抛异常时本次跳过不发帧；cpus/details 返回 Internal error 错误帧。
+            return items ? snapshotFailure() : snapshotError("Internal error");
+        }
+    }
+
+    /**
+     * 由只读快照与单个连接的 {@link StreamState} 构造推送帧（全量 / 增量 / 心跳）。
+     * 不访问 World 或 AE2；只修改传入连接自己的状态与序号，因此不会串帧。
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> frameFromSnapshot(String op, StreamHub.Snapshot snap, StreamState st) {
+        if (!snap.ok) return FrameBuilder.error(snap.error == null ? "Internal error" : snap.error);
+        Object body = snap.body;
         if ("tps".equals(op)) {
-            Map<String, Object> body = tpsBody(p, false);
-            if (body == null) return FrameBuilder.error("TPS 尚未开始采集，请等一两秒再试");
             Map<String, Object> frame = new LinkedHashMap<String, Object>();
             frame.put("t", "f");
             frame.put("sid", st == null ? "" : st.sid);
             frame.put("seq", st == null ? 0 : st.nextSeq());
-            frame.putAll(body);
+            if (body instanceof Map) frame.putAll((Map<String, Object>) body);
             return frame;
         }
-        TileAEMonitor tile = tile(token, p);
-        if (tile == null) return FrameBuilder.error(noTileMessage(p));
-        if ("items".equals(op)) return FrameBuilder.items(tile, Json.boolOf(p, "craftableOnly", true), st);
-        if ("cpus".equals(op)) return FrameBuilder.cpus(tile, st);
-        if ("details".equals(op)) return FrameBuilder.tasks(tile, Json.intOf(p, "cpuid", -1), st);
+        if ("items".equals(op)) return FrameBuilder.items((List<TileAEMonitor.ItemStackResponse>) body, st);
+        if ("cpus".equals(op)) return FrameBuilder.cpus((List<TileAEMonitor.CraftingCPUInfo>) body, st);
+        if ("details".equals(op)) return FrameBuilder.tasks((Collection<TileAEMonitor.CraftTaskItem>) body, st);
         return FrameBuilder.error("UNKNOWN_STREAM:" + op);
+    }
+
+    // ---------------------------------------------------------- 精简负载 DTO
+
+    private static List<Map<String, Object>> slimItems(List<TileAEMonitor.ItemStackResponse> list) {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(list == null ? 0 : list.size());
+        if (list == null) return out;
+        for (TileAEMonitor.ItemStackResponse it : list) {
+            Map<String, Object> m = new LinkedHashMap<String, Object>();
+            m.put("item_name", it.getItem_name());
+            m.put("meta", it.getMeta());
+            m.put("nbt", it.getNbt());
+            m.put("count", it.getCount());
+            m.put("craftable", it.isCraftable());
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static List<Map<String, Object>> slimCpus(List<TileAEMonitor.CraftingCPUInfo> list) {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(list == null ? 0 : list.size());
+        if (list == null) return out;
+        for (TileAEMonitor.CraftingCPUInfo c : list) {
+            Map<String, Object> m = new LinkedHashMap<String, Object>();
+            m.put("idx", c.getIdx());
+            m.put("cpuName", c.getCpuName());
+            m.put("storage", c.getStorage());
+            m.put("parallelism", c.getParallelism());
+            m.put("item", c.getItem());
+            m.put("meta", c.getMeta());
+            m.put("remainingCount", c.getRemainingCount());
+            m.put("startCount", c.getStartCount());
+            m.put("nbt", c.getNbt());
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static List<Map<String, Object>> slimTasks(Collection<TileAEMonitor.CraftTaskItem> list) {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(list == null ? 0 : list.size());
+        if (list == null) return out;
+        for (TileAEMonitor.CraftTaskItem t : list) {
+            Map<String, Object> m = new LinkedHashMap<String, Object>();
+            m.put("name", t.getName());
+            m.put("meta", t.getMeta());
+            m.put("nbt", t.getNbt());
+            m.put("crafting", t.isCrafting());
+            m.put("numberPresent", t.getNumberPresent());
+            m.put("numberSent", t.getNumberSent());
+            m.put("numberRemainingToCraft", t.getNumberRemainingToCraft());
+            m.put("missing", t.getMissing());
+            out.add(m);
+        }
+        return out;
     }
 
     // ------------------------------------------------------------ TPS 帧
@@ -408,6 +591,10 @@ public final class AeService {
      * 片与片之间回一条进度帧 —— 这样既不会长时间卡 tick，也不会在非主线程碰 AE2。
      */
     static void plan(String token, JsonNode p, PlanSink sink) {
+        plan(token, p, sink, false);
+    }
+
+    static void plan(String token, JsonNode p, PlanSink sink, boolean slim) {
         String limited = planRateCheck(token);
         if (limited != null) {
             sink.fail(limited);
@@ -443,7 +630,8 @@ public final class AeService {
                 if (shard.done) {
                     TileAEMonitor.Response<TileAEMonitor.CraftPlan> r = tile.populatePlan(job);
                     if (r.isSucceed()) {
-                        sink.done(r.getBody());
+                        TileAEMonitor.CraftPlan plan = r.getBody();
+                        sink.done(slim && plan != null ? slimPlan(plan) : plan);
                     } else {
                         sink.fail(r.getMessage());
                     }

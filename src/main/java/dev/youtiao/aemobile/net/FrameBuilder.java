@@ -109,11 +109,9 @@ public final class FrameBuilder {
 
     // ------------------------------------------------------------ items
 
-    public static Map<String, Object> items(TileAEMonitor tile, boolean craftableOnly, StreamState st) {
-        TileAEMonitor.Response<List<TileAEMonitor.ItemStackResponse>> resp = tile.getAllStoredItems(craftableOnly);
-        if (!resp.isSucceed()) return error(resp.getMessage());
-
-        List<TileAEMonitor.ItemStackResponse> list = resp.getBody();
+    /** 由共享快照构造 items 帧；只读 {@code list}，不修改快照与其他连接的状态。 */
+    public static Map<String, Object> items(List<TileAEMonitor.ItemStackResponse> list, StreamState st) {
+        if (list == null) return error("items 快照为空");
         Map<String, long[]> current = new LinkedHashMap<String, long[]>();
         for (TileAEMonitor.ItemStackResponse it : list) {
             // 流体滴要带 NBT 才算得出 key（多条流体共用 ae2fc:fluid_drop:0）
@@ -183,16 +181,9 @@ public final class FrameBuilder {
 
     // ------------------------------------------------------------- cpus
 
-    public static Map<String, Object> cpus(TileAEMonitor tile, StreamState st) {
-        TileAEMonitor.Response<List<TileAEMonitor.CraftingCPUInfo>> resp;
-        try {
-            resp = tile.getCraftingCPUInfo();
-        } catch (Exception e) {
-            return error("Internal error");
-        }
-        if (!resp.isSucceed()) return error(resp.getMessage());
-
-        List<TileAEMonitor.CraftingCPUInfo> list = resp.getBody();
+    /** 由共享快照构造 cpus 帧；签名比较与增量状态仍按每个连接独立维护。 */
+    public static Map<String, Object> cpus(List<TileAEMonitor.CraftingCPUInfo> list, StreamState st) {
+        if (list == null) return error("cpus 快照为空");
         Map<Integer, String> current = new LinkedHashMap<Integer, String>();
         for (TileAEMonitor.CraftingCPUInfo c : list) {
             current.put(c.getIdx(), cpuSignature(c));
@@ -256,16 +247,9 @@ public final class FrameBuilder {
 
     // ------------------------------------------------------------ tasks
 
-    public static Map<String, Object> tasks(TileAEMonitor tile, int cpuid, StreamState st) {
-        TileAEMonitor.Response<Collection<TileAEMonitor.CraftTaskItem>> resp;
-        try {
-            resp = tile.getCraftingStatus(cpuid);
-        } catch (Exception e) {
-            return error("Internal error");
-        }
-        if (!resp.isSucceed()) return error(resp.getMessage());
-
-        Collection<TileAEMonitor.CraftTaskItem> list = resp.getBody();
+    /** 由共享快照构造 details 帧；只读 {@code list}。 */
+    public static Map<String, Object> tasks(Collection<TileAEMonitor.CraftTaskItem> list, StreamState st) {
+        if (list == null) return error("details 快照为空");
         Map<String, long[]> current = new LinkedHashMap<String, long[]>();
         Map<String, TileAEMonitor.CraftTaskItem> byKey = new LinkedHashMap<String, TileAEMonitor.CraftTaskItem>();
         for (TileAEMonitor.CraftTaskItem t : list) {
