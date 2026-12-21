@@ -352,6 +352,8 @@ public class TileAEMonitor extends TileEntity {
         private long remainingCount;
         /** 本次合成开始时的总数量，用于计算任务进度 */
         private long startCount;
+        /** AE2 自动化资源模式（CraftingAllow 枚举名），供 App 按游戏内规则排序 */
+        private String allowMode;
 
         public String getCpuName() {
             return cpuName;
@@ -375,6 +377,10 @@ public class TileAEMonitor extends TileEntity {
 
         public long getStartCount() {
             return startCount;
+        }
+
+        public String getAllowMode() {
+            return allowMode;
         }
 
         public int getMeta() {
@@ -676,6 +682,8 @@ public class TileAEMonitor extends TileEntity {
                         }
                         craftingCPUInfo.parallelism = e.getCoProcessors();
                         craftingCPUInfo.storage = e.getAvailableStorage();
+                        craftingCPUInfo.allowMode = e.getCraftingAllowMode() != null
+                                ? e.getCraftingAllowMode().name() : "ALLOW_ALL";
                         i[0]++;
                         return craftingCPUInfo;
                     }).collect(Collectors.toList());

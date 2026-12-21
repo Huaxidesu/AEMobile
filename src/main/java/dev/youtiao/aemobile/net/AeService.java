@@ -468,6 +468,7 @@ public final class AeService {
             m.put("meta", c.getMeta());
             m.put("remainingCount", c.getRemainingCount());
             m.put("startCount", c.getStartCount());
+            m.put("allowMode", c.getAllowMode());
             m.put("nbt", c.getNbt());
             out.add(m);
         }

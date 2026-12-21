@@ -199,7 +199,7 @@ public final class FrameBuilder {
             int i = 0;
             for (TileAEMonitor.CraftingCPUInfo c : list) {
                 d.add(new Object[]{c.getIdx(), c.getCpuName(), c.getStorage(), c.getParallelism(),
-                        c.getItem(), c.getMeta(), c.getRemainingCount(), c.getStartCount()});
+                        c.getItem(), c.getMeta(), c.getRemainingCount(), c.getStartCount(), c.getAllowMode()});
                 if (c.getNbt() != null) nbt.put(String.valueOf(i), c.getNbt());
                 i++;
             }
@@ -210,10 +210,10 @@ public final class FrameBuilder {
             List<Object[]> changed = new ArrayList<Object[]>();
             for (TileAEMonitor.CraftingCPUInfo c : list) {
                 if (!cpuSignature(c).equals(st.cpus.get(c.getIdx()))) {
-                    // v2 增量行：第 5 位为开始时总量，第 6 位为本行 NBT（可为 null）。
-                    // 旧 App 只读前 4 位，不受影响；新 App 据此更新进度并清除上一条任务的 NBT。
+                    // v3 增量行：第 5 位为开始时总量，第 6 位为本行 NBT（可为 null），第 7 位为自动化模式。
+                    // 旧 App 只读前 4 位或前 6 位，不受影响；新 App 据此更新进度、清除上一条任务的 NBT 并同步排序字段。
                     changed.add(new Object[]{c.getIdx(), c.getRemainingCount(), c.getItem(), c.getMeta(),
-                            c.getStartCount(), c.getNbt()});
+                            c.getStartCount(), c.getNbt(), c.getAllowMode()});
                 }
             }
             List<Integer> removed = new ArrayList<Integer>();
@@ -236,13 +236,13 @@ public final class FrameBuilder {
         return f;
     }
 
-    /** 用于判定的轻量签名（不含 cpuName/storage 这些不变字段；含进度与身份 NBT） */
+    /** 用于判定的轻量签名（含进度、身份 NBT 与自动化模式；不含 cpuName/storage 等由其他帧更新或不变的字段） */
     private static String cpuSignature(TileAEMonitor.CraftingCPUInfo c) {
         String nbt = c.getNbt();
         boolean identity = nbt != null && !nbt.isEmpty()
                 && (StreamState.needsNbt(c.getItem()) || renameOfItem(nbt) != null);
         return c.getRemainingCount() + "|" + c.getItem() + "|" + c.getMeta()
-                + "|" + c.getStartCount() + "|" + (identity ? nbt : "");
+                + "|" + c.getStartCount() + "|" + (identity ? nbt : "") + "|" + c.getAllowMode();
     }
 
     // ------------------------------------------------------------ tasks
