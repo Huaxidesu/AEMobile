@@ -1,3 +1,8 @@
+> **停止开发声明**
+> 本分支是已停止开发的旧 Horizon 实现，仅作历史存档与最低限度参考。
+> 代码质量低下，仅供最低限度参考；请勿继续修复、扩展、合并进主分支或用于部署。
+> 当前开发与维护请查看本仓库主分支。
+
 # HorizonModServer
 
 Horizon 服务端模组（modid `dsmnhmobile`，包 `com.dsmnh.mobile.modserver`）：把子服接入 Horizon
